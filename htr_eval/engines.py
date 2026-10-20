@@ -168,10 +168,13 @@ class HostedOCR:
 
 
 class GeminiRec(HostedOCR):
-    """Gemini via Google AI Studio (free tier: rate limited, so 429 is retried with a pause)."""
+    """Gemini via Google AI Studio, PUBLIC images only (DastKhat bake-off). Paced by labeling.ratelimit (needs
+    GEMINI_MAX_REQ_PER_MIN / GEMINI_MAX_REQ_PER_DAY in .env). The privacy-gated labeler is labeling/gemini.py."""
 
     def __init__(self) -> None:
         super().__init__("gemini", "GEMINI_API_KEY")
+        from labeling.ratelimit import Limiter
+        self._lim = Limiter()
         self._model = _env_key("GEMINI_BAKEOFF_MODEL") or "gemini-2.5-flash"  # .env GEMINI_MODEL is a retired model
 
     def recognize(self, line: Image.Image) -> dict:
@@ -179,14 +182,21 @@ class GeminiRec(HostedOCR):
         import time
 
         import requests
+
+        from labeling.ratelimit import describe_429, retry_after_seconds
         body = {"contents": [{"parts": [{"text": OllamaVision.PROMPT},
                                         {"inline_data": {"mime_type": "image/png", "data": base64.b64encode(self._png(line)).decode()}}]}],
                 "generationConfig": {"temperature": 0}}
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{self._model}:generateContent"
-        for wait in (6, 30, 60, 90, 120):  # first wait paces calls under the free-tier per-minute limit
-            time.sleep(wait)
+        for attempt in range(5):
+            self._lim.acquire()
             r = requests.post(url, json=body, headers={"x-goog-api-key": self._key}, timeout=120)
-            if r.status_code not in (429, 500, 503):
+            if r.status_code == 429:
+                print(describe_429(r, self._key), flush=True)
+                time.sleep(retry_after_seconds(r, attempt))
+            elif r.status_code in (500, 503):
+                time.sleep(10 * (attempt + 1))
+            else:
                 break
         r.raise_for_status()
         parts = (r.json().get("candidates") or [{}])[0].get("content", {}).get("parts", [])

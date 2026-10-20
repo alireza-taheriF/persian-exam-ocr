@@ -25,6 +25,7 @@ def main() -> int:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--engine", required=True)
     p.add_argument("--truth", type=Path, default=DEFAULT_TRUTH)
+    p.add_argument("--only", type=Path, default=None, help="keep only images present in this predictions JSONL")
     p.add_argument("--out", type=Path, default=None, help="explicit cache file (resume/append)")
     p.add_argument("--tag", default="", help="cache-file suffix, e.g. dk50 for the DastKhat bake-off")
     p.add_argument("--subset-pages", type=int, default=0)
@@ -35,6 +36,9 @@ def main() -> int:
             else load_truth(args.truth))
     if args.subset_pages:
         rows = subset_pages(rows, args.subset_pages)
+    if args.only:
+        keep = {r["image_path"] for r in load_jsonl(args.only)}
+        rows = [r for r in rows if r["image_path"] in keep]
     CACHE.mkdir(parents=True, exist_ok=True)
     out = args.out or CACHE / ((args.lines.stem + "." if args.lines else "") + args.engine.replace(":", "_").replace("@", "+").replace(",", "+") + (f".{args.tag}" if args.tag else "") + ".jsonl")
     done = {r["image_path"] for r in load_jsonl(out)} if out.exists() else set()
