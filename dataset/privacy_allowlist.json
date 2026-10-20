@@ -5,7 +5,7 @@
    "train": 6579
   },
   "gold_lines": 0,
-  "send": false
+  "send": true
  },
  "جزوه_دست_نویس_حسابداری_پیشرفته_2": {
   "lines": 5471,
@@ -13,7 +13,7 @@
    "train": 5471
   },
   "gold_lines": 0,
-  "send": false
+  "send": true
  },
  "تحلیل_سازه_مهندس_طاحونی": {
   "lines": 4459,
@@ -29,7 +29,7 @@
    "test": 1467
   },
   "gold_lines": 60,
-  "send": false
+  "send": true
  },
  "جزوه_دست_نویس_حسابداری_بخش_عمومی": {
   "lines": 1151,
@@ -37,7 +37,7 @@
    "val": 1151
   },
   "gold_lines": 0,
-  "send": false
+  "send": true
  },
  "Summary_of_Yule": {
   "lines": 596,
@@ -45,7 +45,7 @@
    "val": 596
   },
   "gold_lines": 0,
-  "send": false
+  "send": true
  },
  "جزوه_دست_نویس_اصول_حسابداری_1": {
   "lines": 580,
@@ -53,7 +53,7 @@
    "test": 580
   },
   "gold_lines": 60,
-  "send": false
+  "send": true
  },
  "اصول_تنظیم_و_کنترل_بودجه_دولت": {
   "lines": 547,
@@ -61,7 +61,7 @@
    "val": 547
   },
   "gold_lines": 0,
-  "send": false
+  "send": true
  },
  "مقدمات_راهنمایی_و_مشاوره": {
   "lines": 287,
@@ -69,7 +69,7 @@
    "test": 287
   },
   "gold_lines": 60,
-  "send": false
+  "send": true
  },
  "تست_های_ا_مار_کاربردی1_فصل_1تا4هادی_رنجبران": {
   "lines": 276,
@@ -85,7 +85,7 @@
    "test": 215
   },
   "gold_lines": 60,
-  "send": false
+  "send": true
  },
  "web/7c256528-994d-4017-885a-5e16b63a6df6": {
   "lines": 45,
