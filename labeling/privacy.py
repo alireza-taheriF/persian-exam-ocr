@@ -46,6 +46,8 @@ def sendable_docs() -> set[str]:
 
 def assert_sendable(row: dict) -> None:
     """Raise unless this row's image may be sent outside the machine. Call before EVERY hosted-model request."""
+    if row.get("synthetic") is True and row.get("image_path") == "synthetic":  # control-code image: no student data
+        return
     path = str(row.get("image_path") or row.get("source_image") or "")
     if "eval" in Path(path).parts:
         raise PermissionError(f"{path}: nothing under eval/ may be sent")

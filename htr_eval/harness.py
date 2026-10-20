@@ -70,6 +70,16 @@ def wer_line(ref: str, hyp: str) -> float:
     return levenshtein(normalize_text(ref).split(), normalize_text(hyp).split())
 
 
+def _ns(text: str) -> str:
+    """Spacing-insensitive form: ZWNJ removed, whitespace collapsed (applied to reference AND output)."""
+    return " ".join(text.replace("\u200c", "").split())
+
+
+def _zs(text: str) -> str:
+    """Half-space as space: ZWNJ -> space, whitespace collapsed (fixes «ربات‌ها» vs «ربات ها»)."""
+    return " ".join(text.replace("\u200c", " ").split())
+
+
 def score(truth: list[dict], preds: dict[str, str], seconds: dict[str, float] | None = None) -> dict:
     refs = [normalize_text(r["text"]) for r in truth]
     hyps = [normalize_text(preds.get(r["image_path"], "")) for r in truth]
@@ -81,6 +91,8 @@ def score(truth: list[dict], preds: dict[str, str], seconds: dict[str, float] | 
         "cer": round(corpus_cer(refs, hyps), 4),
         "wer": round(wer, 4),
         "word_accuracy_pct": round(100 * (1 - wer), 2),
+        "wer_ns": round(corpus_wer([_ns(x) for x in refs], [_ns(x) for x in hyps]), 4),
+        "wer_zs": round(corpus_wer([_zs(x) for x in refs], [_zs(x) for x in hyps]), 4),
         "empty_pct": round(100 * sum(not h.strip() for h in hyps) / len(hyps), 1),
         "repeat_pct": round(100 * sum(bool(re.search(r"(.)\1{7}", h)) for h in hyps) / len(hyps), 1),
         "sec_per_line": round(sum(seconds[r["image_path"]] for r in truth if r["image_path"] in seconds) / max(1, sum(r["image_path"] in seconds for r in truth)), 2) if seconds else None,
@@ -105,7 +117,7 @@ def main() -> int:
     rep = score(truth, preds, {r["image_path"]: r["seconds"] for r in pred_rows if "seconds" in r})
 
     print(f"{args.pred.name}: pages={rep['pages']} lines={rep['lines']} missing={rep['missing_predictions']}")
-    print(f"  CER {rep['cer']:.4f}   WER {rep['wer']:.4f}   word accuracy {rep['word_accuracy_pct']:.2f}%")
+    print(f"  CER {rep['cer']:.4f}   WER {rep['wer']:.4f}   word accuracy {rep['word_accuracy_pct']:.2f}%   WER(no-ZWNJ) {rep['wer_ns']:.4f}   WER(ZWNJ=space) {rep['wer_zs']:.4f}")
     print(f"  empty {rep['empty_pct']}%  repeat {rep['repeat_pct']}%  s/line {rep['sec_per_line']}")
     print("  top word errors (ref → hyp ×n):")
     for e in rep["top_word_errors"]:

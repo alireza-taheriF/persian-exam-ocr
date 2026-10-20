@@ -38,7 +38,7 @@ def row(name: str, truth: list[dict], preds: dict[str, str], secs: dict[str, flo
     t = [secs[r["image_path"]] for r in got if r["image_path"] in secs]
     sec = f"{sum(t) / len(t):.2f}" if t else "manual"
     flag = f" ({note})" if note else ""
-    return f"| {name}{flag} | {len(got)} | {s['cer']:.4f} | {s['wer']:.4f} | {s['word_accuracy_pct']:.1f}% | {sec} |"
+    return f"| {name}{flag} | {len(got)} | {s['cer']:.4f} | {s['wer']:.4f} | {s['wer_ns']:.4f} | {s['wer_zs']:.4f} | {s['word_accuracy_pct']:.1f}% | {sec} |"
 
 
 def main() -> None:
@@ -55,7 +55,7 @@ def main() -> None:
         preds = {mp[p.stem]: p.read_text(encoding="utf-8") for p in d.glob("*.txt") if p.stem in mp}
         if preds:
             rows.append(row(d.name, truth, preds, {}, f"manual, {len(preds)} images" if len(preds) < 20 else "manual"))
-    print("| engine | images | CER | WER | word acc | s/image |\n|---|---|---|---|---|---|")
+    print("| engine | images | CER | WER (strict) | WER (no-ZWNJ) | WER (ZWNJ=space) | word acc | s/image |\n|---|---|---|---|---|---|---|---|")
     print("\n".join(sorted(rows, key=lambda r: float(r.split("|")[4]))))
 
 
