@@ -27,6 +27,7 @@ from scripts.label_web import state
 from training.eval.metrics import corpus_cer
 
 OUT = ROOT / "htr_eval" / "lora"
+MAX_PIXELS = 150_000
 
 
 def load_data() -> tuple[list[dict], list[dict]]:
@@ -107,12 +108,24 @@ def main() -> int:
     prev = best
     for epoch in range(done[-1] + 1 if done else 1, args.epochs + 1):
         model.train()
-        total, n = 0.0, 0
+        total, n, skipped = 0.0, 0, 0
         for i, r in enumerate(train, 1):
-            batch = encode(eng, Image.open(ROOT / r["image_path"]).convert("RGB"), r["text"]).to(eng._dev)
-            loss = model(**batch).loss / args.accum
-            loss.backward()
-            total, n = total + loss.item() * args.accum, n + 1
+            img = Image.open(ROOT / r["image_path"]).convert("RGB")
+            if img.width * img.height > MAX_PIXELS:  # a few huge crops blow the 16 GB memory budget
+                k = (MAX_PIXELS / (img.width * img.height)) ** 0.5
+                img = img.resize((round(img.width * k), round(img.height * k)), Image.Resampling.LANCZOS)
+            try:
+                batch = encode(eng, img, r["text"]).to(eng._dev)
+                loss = model(**batch).loss / args.accum
+                loss.backward()
+                total, n = total + loss.item() * args.accum, n + 1
+            except RuntimeError as e:
+                if "out of memory" not in str(e):
+                    raise
+                print(f"OOM, skipped {r['image_path']}", flush=True)
+                skipped += 1
+                opt.zero_grad()
+            torch.mps.empty_cache()
             if i % args.accum == 0 or i == len(train):
                 torch.nn.utils.clip_grad_norm_(params, 1.0)
                 opt.step()
@@ -123,9 +136,9 @@ def main() -> int:
         cer = val_cer(eng, val)
         model.save_pretrained(OUT / f"epoch{epoch}")
         with log.open("a") as f:
-            f.write(json.dumps({"epoch": epoch, "train_loss": round(total / n, 4), "val_cer": round(cer, 4),
+            f.write(json.dumps({"epoch": epoch, "train_loss": round(total / max(1, n), 4), "skipped": skipped, "val_cer": round(cer, 4),
                                 "minutes": round((time.time() - t_start) / 60, 1)}) + "\n")
-        print(f"epoch {epoch}: train loss {total / n:.4f}  val CER {cer:.4f}")
+        print(f"epoch {epoch}: train loss {total / max(1, n):.4f}  val CER {cer:.4f}  skipped(OOM) {skipped}", flush=True)
         if prev is None or cer < prev:
             model.save_pretrained(OUT / "best")
         elif cer > prev:
