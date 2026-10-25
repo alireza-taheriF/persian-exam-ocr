@@ -30,9 +30,27 @@ OUT = ROOT / "htr_eval" / "lora"
 
 
 def load_data() -> tuple[list[dict], list[dict]]:
+    """Human labels + Claude-read labels (usable by the Persian rule); human text wins on overlap. No gold documents."""
+    import re
     gold_docs = {r["source_document"] for r in load_jsonl(ROOT / "dataset" / "gold.jsonl")}
-    page = {r["image_path"]: r["source_image"] for r in load_jsonl(ROOT / "dataset" / "label_queue.jsonl")}
-    rows = [{**r, "page": page[p]} for p, r in state().items() if r["text"].strip() and not r["unreadable"]]
+    page = {}
+    for q in ("label_queue", "pilot_queue", "pilot_queue_b", "audit_queue"):
+        f = ROOT / "dataset" / f"{q}.jsonl"
+        page.update({r["image_path"]: r["source_image"] for r in load_jsonl(f)} if f.exists() else {})
+    persian = re.compile(r"[\u0600-\u06FF]")
+
+    def usable(t: str) -> bool:
+        letters = re.findall(r"[A-Za-z\u0600-\u06FF]", t)
+        return len(persian.findall(t)) >= 3 and len(persian.findall(t)) / max(1, len(letters)) >= 0.5
+
+    by_path = {r["image_path"]: {"image_path": r["image_path"], "text": r["text"], "source_document": r["source_document"], "src": "claude"}
+               for r in load_jsonl(ROOT / "dataset" / "claude_labels.jsonl") if usable(r["text"])}
+    for p, r in state().items():  # human decisions override; empty/unreadable ones drop the line
+        if r["unreadable"] or not r["text"].strip():
+            by_path.pop(p, None)
+        else:
+            by_path[p] = {"image_path": p, "text": r["text"], "source_document": r["source_document"], "src": "human"}
+    rows = [{**r, "page": page.get(r["image_path"]) or r["image_path"]} for r in by_path.values()]
     assert not [r for r in rows if r["source_document"] in gold_docs], "gold document in training data"
     pages = sorted({r["page"] for r in rows}, key=lambda p: hashlib.sha1(p.encode()).hexdigest())
     val_pages = set(pages[: max(1, math.ceil(0.1 * len(pages)))])
@@ -46,7 +64,8 @@ def encode(eng: HFVisionLM, img: Image.Image, answer: str) -> dict:
     n_prompt = eng._proc(images=[img], text=[prompt], return_tensors="pt")["input_ids"].shape[1]
     labels = full["input_ids"].clone()
     labels[:, :n_prompt] = -100
-    return {**full, "labels": labels}
+    full["labels"] = labels
+    return full
 
 
 def val_cer(eng: HFVisionLM, val: list[dict]) -> float:
