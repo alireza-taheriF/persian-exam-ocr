@@ -19,7 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-QUEUE, LABELS = ROOT / "dataset" / "label_queue.jsonl", ROOT / "dataset" / "human_labels.jsonl"
+QUEUE, LABELS = ROOT / "dataset" / "label_queue.jsonl", ROOT / "dataset" / "human_labels.jsonl"  # QUEUE: see --queue
 
 PAGE = """<!doctype html><meta charset=utf-8><title>label</title>
 <style>body{font:16px system-ui;max-width:1100px;margin:16px auto;padding:0 16px}
@@ -85,7 +85,7 @@ def make_handler(queue: list[dict], drafts):  # drafts: callable returning {imag
                 except (ValueError, IndexError, OSError):
                     return self._send(404, b"", "text/plain")
             if self.path == "/api/next":
-                st = state()
+                st = {p: r for p, r in state().items() if p in {q["image_path"] for q in queue}}
                 secs = [r["seconds"] for r in st.values() if r.get("seconds")]
                 med = round(statistics.median(secs), 1) if secs else None
                 for i, q in enumerate(queue):
@@ -124,8 +124,9 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--drafts", type=Path, required=True, help="predictions JSONL used to prefill the text field")
     ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--queue", type=Path, default=QUEUE, help="queue JSONL (default dataset/label_queue.jsonl)")
     args = ap.parse_args()
-    queue = read_jsonl(QUEUE)
+    queue = read_jsonl(ROOT / args.queue)
     path = ROOT / args.drafts
 
     def drafts() -> dict[str, str]:  # re-read each time: the draft run may still be producing lines

@@ -28,7 +28,7 @@ def sheet(rows: list[dict], path: Path) -> list[dict]:
         img.paste(c, (60, y))
         d.line((0, y + H + 3, W, y + H + 3), fill="#bbb")
         y += H + 8
-        out.append({"n": n, "image_path": r["image_path"]})
+        out.append({"n": n, "image_path": r["image_path"], "source_document": r.get("source_document", "")})
     img.crop((0, 0, W, y)).save(path)
     return out
 
@@ -37,6 +37,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("which", choices=("gold-subset", "pilot"))
     ap.add_argument("out")
+    ap.add_argument("--queue", default="dataset/pilot_queue.jsonl")
     ap.add_argument("--start", type=int, default=0)
     ap.add_argument("--count", type=int, default=0)
     a = ap.parse_args()
@@ -44,7 +45,7 @@ def main() -> None:
         from labeling.shootout import rows_for
         rows = rows_for("subset")
     else:
-        rows = [json.loads(l) for l in (ROOT / "dataset" / "pilot_queue.jsonl").read_text(encoding="utf-8").splitlines()]
+        rows = [json.loads(l) for l in (ROOT / a.queue).read_text(encoding="utf-8").splitlines()]
     if a.count:
         rows = rows[a.start:a.start + a.count]
     out = Path(a.out)
