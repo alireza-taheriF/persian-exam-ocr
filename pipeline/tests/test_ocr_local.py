@@ -22,3 +22,28 @@ def test_remote_client_refused_without_opt_in(monkeypatch):
 def test_loop_filter_drops_digit_loops_but_keeps_dot_leaders():
     assert ocr._is_loop("۱۶۲۴۳۵۲۶۳" * 3)
     assert not ocr._is_loop("....۱۲۰۰ = ۱۴۰.... ÷ اس")
+
+
+def test_ensemble_env_switch(monkeypatch):
+    monkeypatch.delenv("OCR_ENSEMBLE", raising=False)
+    assert ocr._ensemble_engines() == []
+    monkeypatch.setenv("OCR_ENSEMBLE", "1")
+    assert "qwen3vl-fa" in ocr._ensemble_engines()
+    monkeypatch.setenv("OCR_ENSEMBLE", "a, b")
+    assert ocr._ensemble_engines() == ["a", "b"]
+
+
+def test_fuse_lines_votes_and_drops_loops_and_empties():
+    runs = [["من به خانه رفتم", "", "x"], ["من به خانه رفتم", "سلام", "x"], ["من به حانه رفتم", "۱۶۲۴۳۵۲۶۳" * 3, ""]]
+    out = ocr._fuse_lines(runs)
+    assert out[0] == "من به خانه رفتم"
+    assert out[1] == "سلام"  # empty and looping candidates are ignored
+
+
+def test_ensemble_survives_one_failing_engine(monkeypatch):
+    def fake(engine, crops):
+        if engine == "bad":
+            raise RuntimeError("boom")
+        return ["متن" for _ in crops]
+    monkeypatch.setattr(ocr, "_read_all", fake)
+    assert ocr._ensemble_lines([object(), object()], ["bad", "good"]) == ["متن", "متن"]

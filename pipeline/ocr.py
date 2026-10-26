@@ -235,18 +235,30 @@ def extract_text_with_vlm(base64_image: str) -> str:
     return _message_content_to_text(message.content)
 
 
+def _python_for(engine: str | None) -> str:
+    """Interpreter for an engine: kraken lives in its own venv (OCR_KRAKEN_PYTHON), the rest in OCR_PYTHON."""
+    root = _PROJECT_ROOT
+    if engine and engine.startswith("kraken"):
+        return os.environ.get("OCR_KRAKEN_PYTHON") or str(root / ".venv-kraken" / "bin" / "python")
+    venv_python = root / ".venv" / "bin" / "python"
+    return os.environ.get("OCR_PYTHON") or (str(venv_python) if venv_python.exists() else sys.executable)
+
+
+def _start_worker(engine: str | None = None) -> subprocess.Popen:
+    python = _python_for(engine)
+    env = {**os.environ, "OCR_ENGINE": engine} if engine else None
+    proc = subprocess.Popen([python, "-m", "htr_eval.ocr_worker"], cwd=_PROJECT_ROOT, stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, text=True, encoding="utf-8", env=env)
+    if '"ready"' not in (proc.stdout.readline() or ""):
+        raise RuntimeError(f"local OCR worker failed to start with {python} (see its log above)")
+    return proc
+
+
 def _worker() -> subprocess.Popen:
     """Start (once) the local OCR worker; OCR_PYTHON must have torch + transformers>=5."""
     global _WORKER
     if _WORKER is None or _WORKER.poll() is not None:
-        venv_python = _PROJECT_ROOT / ".venv" / "bin" / "python"
-        python = os.environ.get("OCR_PYTHON") or (str(venv_python) if venv_python.exists() else sys.executable)
-        _WORKER = subprocess.Popen(
-            [python, "-m", "htr_eval.ocr_worker"], cwd=_PROJECT_ROOT, stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, text=True, encoding="utf-8",
-        )
-        if '"ready"' not in (_WORKER.stdout.readline() or ""):
-            raise RuntimeError(f"local OCR worker failed to start with {python} (see its log above)")
+        _WORKER = _start_worker()
     return _WORKER
 
 
@@ -278,6 +290,69 @@ def _split_lines(region: Image.Image) -> list[Image.Image]:
     crops = [region.crop((max(0, int(x1) - _LINE_PAD), max(0, int(y1) - _LINE_PAD),
                           min(w, int(x2) + _LINE_PAD), min(h, int(y2) + _LINE_PAD))) for x1, y1, x2, y2 in boxes]
     return crops or [region]
+
+
+_ENSEMBLE_DEFAULT = "ollama-vision:gemma3:12b,qwen3vl-fa,ollama-vision:qwen3-vl:8b-instruct,kraken-ppocrv6"
+
+
+def _ensemble_engines() -> list[str]:
+    """OCR_ENSEMBLE=1 -> the measured default set; =a,b,c -> that list; unset/0 -> single engine (OCR_ENGINE)."""
+    v = os.environ.get("OCR_ENSEMBLE", "").strip()
+    if v in ("", "0"):
+        return []
+    return _ENSEMBLE_DEFAULT.split(",") if v == "1" else [e.strip() for e in v.split(",") if e.strip()]
+
+
+def _read_all(engine: str, crops: list[Image.Image]) -> list[str]:
+    """One engine over every crop, then shut it down: only one big model sits in memory at a time."""
+    proc = _start_worker(engine)
+    try:
+        out = []
+        for crop in crops:
+            proc.stdin.write(json.dumps({"png": _pil_to_base64(crop)}) + "\n")
+            proc.stdin.flush()
+            reply = proc.stdout.readline()
+            if not reply:
+                raise RuntimeError(f"engine {engine} died")
+            out.append(json.loads(reply)["text"])
+        return out
+    finally:
+        proc.stdin.close()
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        if engine.startswith("ollama-vision:"):  # free Ollama's copy before the next engine loads (localhost only)
+            import requests
+            base = os.environ.get("CORRECTOR_BASE_URL", "http://localhost:11434").rstrip("/")
+            model = engine[len("ollama-vision:"):].partition("@")[0]
+            try:
+                requests.post(f"{base}/api/generate", json={"model": model, "keep_alive": 0}, timeout=30)
+            except requests.RequestException:
+                pass
+
+
+def _fuse_lines(per_engine: list[list[str]]) -> list[str]:
+    """Per line: drop empty/looping candidates, then word-vote (htr_eval.ensemble). Empty if nothing usable."""
+    from htr_eval.ensemble import fuse
+    from pipeline.normalizer import normalize_text
+    fused = []
+    for cands in zip(*per_engine):
+        usable = [normalize_text(c) for c in cands if c.strip() and not _is_loop(c)]
+        fused.append(fuse(usable) if usable else "")
+    return fused
+
+
+def _ensemble_lines(crops: list[Image.Image], engines: list[str]) -> list[str]:
+    runs = []
+    for e in engines:
+        try:
+            runs.append(_read_all(e, crops))
+        except Exception as exc:  # one broken engine must not sink the page
+            logger.warning("ensemble engine %s skipped: %s", e, exc)
+    if not runs:
+        raise RuntimeError("every ensemble engine failed")
+    return _fuse_lines(runs)
 
 
 def get_ocr_status() -> dict[str, str | bool]:
@@ -319,8 +394,20 @@ def run_ocr(original_image: np.ndarray, blocks: list[dict]) -> list[dict]:
     if config_error:
         logger.warning("%s Text blocks will be exported as crops.", config_error)
 
+    ensemble = [] if remote else _ensemble_engines()
+    fused: dict[int, list[str]] = {}
+    if ensemble and not config_error:
+        pending = [(i, _split_lines(_crop_region(pil_image, b["bbox"]))) for i, b in enumerate(blocks)
+                   if not should_crop(b) and _wants_ocr(b)]
+        flat = [c for _, crops in pending for c in crops]
+        texts = _ensemble_lines(flat, ensemble) if flat else []
+        pos = 0
+        for i, crops in pending:
+            fused[i] = texts[pos:pos + len(crops)]
+            pos += len(crops)
+
     ocr_calls = 0
-    for block in blocks:
+    for index, block in enumerate(blocks):
         if should_crop(block):
             block["text"] = None
             block["illegible"] = False
@@ -345,6 +432,8 @@ def run_ocr(original_image: np.ndarray, blocks: list[dict]) -> list[dict]:
                     time.sleep(_OCR_REQUEST_DELAY_SEC)
                 text = extract_text_with_vlm(_pil_to_base64(_prepare_ocr_region(region)))
                 ocr_calls += 1
+            elif ensemble:
+                text = "\n".join(t for t in fused[index] if t.strip())
             else:
                 lines = map(recognize_line, _split_lines(region))
                 text = "\n".join(t for t in lines if t.strip() and not _is_loop(t))

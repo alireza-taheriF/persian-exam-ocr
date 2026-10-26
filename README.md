@@ -54,6 +54,17 @@ python3.12 -m venv .venv-ocr
 export OCR_PYTHON=$PWD/.venv-ocr/bin/python   # default: ./.venv/bin/python
 ```
 
+**Ensemble mode (slower, more accurate).** `OCR_ENSEMBLE=1` reads every line with four local engines one after another
+(only one model in memory at a time) and takes a word-level vote. On the 168 scorable gold lines it measured word accuracy
+33–36% against 25.7% for the single default engine (full table in `htr_eval/REPORT.md`), at roughly 20–25 s per line. Extra setup:
+
+```bash
+ollama pull gemma3:12b && ollama pull qwen3-vl:8b-instruct     # Ollama must be running on localhost
+python3.12 -m venv .venv-kraken && .venv-kraken/bin/pip install "kraken>=7.1.0" "scipy==1.16.3" huggingface_hub
+.venv-kraken/bin/python -c "from huggingface_hub import hf_hub_download as d; d('small-models-for-glam/kraken-ppocrv6-medium','medium.safetensors',local_dir='htr_eval/models/kraken-ppocrv6-medium')"
+export OCR_ENSEMBLE=1      # or a comma list of engines, e.g. OCR_ENSEMBLE=qwen3vl-fa,kraken-ppocrv6
+```
+
 Remote vision APIs are **off**: set `OCR_ALLOW_REMOTE=1` to opt in (block crops are then uploaded to `VLM_API_BASE`).
 LLM post-correction (Ollama) did not improve WER in our tests, so it is not part of the pipeline.
 

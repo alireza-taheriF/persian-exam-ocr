@@ -47,3 +47,21 @@ No must-fix. Fixed: remote-only script now documents `OCR_ALLOW_REMOTE=1`; added
 
 ## 6. Next experiment
 LoRA fine-tune of qwen3vl-fa on real handwriting (`MR3z4/persian-handwriting-ocr`, CC-BY-NC). Caveat from earlier work: LoRA on model-made labels failed and ~55% of real-page crops are fragments, so fix line segmentation/labels before training.
+
+## Update 2026-10-26: what changed after the first report
+Full gold (168 scorable lines), same harness, strict WER / content WER (punctuation stripped, ZWNJ = space):
+
+| Setup | CER | WER | WER content | Word acc | s/line |
+|---|---|---|---|---|---|
+| qwen3vl-fa (default engine) | 0.3707 | 0.7430 | 0.6674 | 25.7% | 2.9 |
+| gemma3:12b as vision model (Ollama) | 0.3553 | 0.7052 | 0.6588 | 29.5% | 8.3 |
+| LoRA on 292 reviewed lines | 0.4150 | 0.7597 | 0.6791 | 24.0% | 2.8 |
+| LoRA + 428 DastKhat sentences (43 writers) | 0.4500 | 0.7330 | 0.7016 | 26.7% | 7.7 |
+| Vote, 3 engines (gemma, qwen_fa, qwen8b), line medoid | 0.3033 | 0.6663 | 0.5893 | 33.4% | ~20 |
+| Vote, 4 engines (+kraken), word-level | 0.3006 | 0.6496 | 0.5893 | 35.0% | ~21 |
+| Vote, 5 engines (+LoRA-DastKhat), word-level | 0.2973 | 0.6407 | 0.5775 | 35.9% | ~25 |
+
+- LoRA did not help: ~290 lines from effectively two writers overfit, and adding DastKhat made the model write fluent sentences that are not on the page.
+- The vote is the only change beating the best single engine by more than 0.05 WER. The engine combinations were chosen on gold from a handful of options, so expect a little less on new data.
+- `OCR_ENSEMBLE=1` wires the 4-engine vote into `pipeline/ocr.py` (README has the setup). Smoke test on the single fixture page (synthetic, English): 16 lines, 350 s. That checks the plumbing, not accuracy.
+- Gemini free tier is capped at 20 requests/day per model, so it was only usable for small tests. Claude vision-read labels audited at 4/100 lines changed (CER 0.0089 vs the reviewer), with the caveat that review took a median 1.1 s per line.
