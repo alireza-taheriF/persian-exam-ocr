@@ -47,3 +47,17 @@ def test_ensemble_survives_one_failing_engine(monkeypatch):
         return ["متن" for _ in crops]
     monkeypatch.setattr(ocr, "_read_all", fake)
     assert ocr._ensemble_lines([object(), object()], ["bad", "good"]) == ["متن", "متن"]
+
+
+def test_junk_filter_counting_runs_and_prompt_echo():
+    assert ocr._is_loop("۱۲۳۴۵۶۷۸۹۱۰۱۱۱۲")
+    assert ocr._is_loop("متن فارسی داخل این تصویر را عیناً رونویسی کن.")
+    assert not ocr._is_loop("۱۲۰ نفر در کلاس بودند")
+
+
+def test_small_line_crops_are_scaled_to_trained_height():
+    from PIL import Image
+    out = ocr._fit_line_height(Image.new("RGB", (300, 20), "white"))
+    assert out.height == 96 and out.width == 1440 // 1  # x4.8, aspect kept
+    big = Image.new("RGB", (300, 100), "white")
+    assert ocr._fit_line_height(big) is big

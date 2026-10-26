@@ -274,8 +274,22 @@ def recognize_line(line: Image.Image) -> str:
     return json.loads(reply)["text"]
 
 
+_COUNTING_RE = re.compile(r"۱۲۳۴۵۶|۲۳۴۵۶۷|123456|234567")
+_PROMPT_ECHO = ("رونویسی کن", "داخل این تصویر")  # a model that answers with (part of) our own instruction
+
+
 def _is_loop(text: str) -> bool:
-    return any(m.end() - m.start() >= 24 for m in _LOOP_RE.finditer(text))
+    """Decoding junk: a repeated unit, a 1-2-3-4-5-6 counting run, or the model repeating the prompt."""
+    return (any(m.end() - m.start() >= 24 for m in _LOOP_RE.finditer(text)) or bool(_COUNTING_RE.search(text))
+            or any(p in text for p in _PROMPT_ECHO))
+
+
+def _fit_line_height(crop: Image.Image, min_h: int = 64, target_h: int = 96, max_scale: float = 6.0) -> Image.Image:
+    """Chat/phone photos give 10-20 px lines; the engines were measured on ~100 px crops, so scale small ones up."""
+    if crop.height >= min_h:
+        return crop
+    k = min(max_scale, target_h / max(1, crop.height))
+    return crop.resize((round(crop.width * k), round(crop.height * k)), Image.Resampling.LANCZOS)
 
 
 def _split_lines(region: Image.Image) -> list[Image.Image]:
@@ -289,7 +303,7 @@ def _split_lines(region: Image.Image) -> list[Image.Image]:
     w, h = region.size
     crops = [region.crop((max(0, int(x1) - _LINE_PAD), max(0, int(y1) - _LINE_PAD),
                           min(w, int(x2) + _LINE_PAD), min(h, int(y2) + _LINE_PAD))) for x1, y1, x2, y2 in boxes]
-    return crops or [region]
+    return [_fit_line_height(c) for c in (crops or [region])]
 
 
 _ENSEMBLE_DEFAULT = "ollama-vision:gemma3:12b,qwen3vl-fa,ollama-vision:qwen3-vl:8b-instruct,kraken-ppocrv6"
