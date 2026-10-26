@@ -9,6 +9,7 @@ Each epoch: checkpoint htr_eval/lora/epoch<N>, validation CER; stops when it get
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 import json
 import math
@@ -27,7 +28,9 @@ from scripts.label_web import state
 from training.eval.metrics import corpus_cer
 
 OUT = ROOT / "htr_eval" / "lora"
-MAX_PIXELS = 150_000
+MAX_PIXELS = 100_000
+DASTKHAT = False  # set by --dastkhat
+OWN_REPEAT = 2  # our lecture-note lines are the target domain: seen this many times per epoch
 
 
 def load_data() -> tuple[list[dict], list[dict]]:
@@ -53,9 +56,20 @@ def load_data() -> tuple[list[dict], list[dict]]:
             by_path[p] = {"image_path": p, "text": r["text"], "source_document": r["source_document"], "src": "human"}
     rows = [{**r, "page": page.get(r["image_path"]) or r["image_path"]} for r in by_path.values()]
     assert not [r for r in rows if r["source_document"] in gold_docs], "gold document in training data"
+    ext = ROOT / "dataset" / "external" / "dastkhat" / "rows.jsonl"
+    if DASTKHAT and ext.exists():  # public multi-writer data; `page` = writer, so validation is writer-held-out
+        rows += [r for r in load_jsonl(ext) if r["split"] != "test" and (ROOT / r["image_path"]).exists()]
     pages = sorted({r["page"] for r in rows}, key=lambda p: hashlib.sha1(p.encode()).hexdigest())
     val_pages = set(pages[: max(1, math.ceil(0.1 * len(pages)))])
     return [r for r in rows if r["page"] not in val_pages], [r for r in rows if r["page"] in val_pages]
+
+
+def bucket_pad(img: Image.Image, w_step: int = 192, h_step: int = 64) -> Image.Image:
+    """Pad (white, centred) to a multiple of w_step x h_step: few distinct shapes, so MPS does not cache a kernel per size."""
+    w, h = -(-img.width // w_step) * w_step, -(-img.height // h_step) * h_step
+    out = Image.new("RGB", (w, h), "white")
+    out.paste(img, ((w - img.width) // 2, (h - img.height) // 2))
+    return out
 
 
 def encode(eng: HFVisionLM, img: Image.Image, answer: str) -> dict:
@@ -81,10 +95,15 @@ def main() -> int:
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--accum", type=int, default=8)
     ap.add_argument("--max-minutes", type=float, default=150)
+    ap.add_argument("--dastkhat", action="store_true", help="add the public multi-writer DastKhat rows")
+    ap.add_argument("--out", default="lora", help="adapter dir name under htr_eval/")
     ap.add_argument("--limit", type=int, default=0, help="smoke test: use only N training lines")
     args = ap.parse_args()
 
+    global DASTKHAT, OUT
+    DASTKHAT, OUT = args.dastkhat, ROOT / "htr_eval" / args.out
     train, val = load_data()
+    train = [r for r in train for _ in range(OWN_REPEAT if r.get("src") else 1)]
     if args.limit:
         train, val = train[: args.limit], val[: max(2, args.limit // 5)]
     print(f"train {len(train)} lines, val {len(val)} lines ({len({r['page'] for r in val})} pages)")
@@ -125,6 +144,7 @@ def main() -> int:
                 print(f"OOM, skipped {r['image_path']}", flush=True)
                 skipped += 1
                 opt.zero_grad()
+            gc.collect()
             torch.mps.empty_cache()
             if i % args.accum == 0 or i == len(train):
                 torch.nn.utils.clip_grad_norm_(params, 1.0)
