@@ -43,24 +43,35 @@ PAGE = """<!doctype html><meta charset=utf-8><title>Review</title>
  <button onclick=up()>Read</button> <span id=st></span>
  <button id=save style="display:none" onclick=save()>Save corrections</button>
 </div>
-<div id=recent></div><img id=page style="display:none;max-width:40%"><div id=lines></div>
+<div id=recent></div>
+<p id=hint style="display:none"><small>Missed a line? Drag a box around it on the page below: it is added to the list with a draft you can fix.</small></p>
+<div id=wrap style="position:relative;display:none;max-width:100%;touch-action:none"><img id=page style="max-width:100%;display:block"><div id=sel style="position:absolute;border:2px solid #d00;display:none;pointer-events:none"></div></div>
+<div id=lines></div>
 <script>
 let sid=null,drafts=[],poll=null;const $=i=>document.getElementById(i);
 async function up(){const f=$('f').files[0];if(!f)return;$('st').textContent='uploading…';
  const r=await fetch('/api/upload?mode='+$('mode').value,{method:'POST',body:f});const j=await r.json();
  if(j.error){$('st').textContent=j.error;return}open_(j.id)}
-function open_(id){sid=id;$('lines').innerHTML='';$('save').style.display='none';$('page').src='/page/'+id;$('page').style.display='';
+function open_(id){sid=id;$('lines').innerHTML='';$('save').style.display='none';$('page').src='/page/'+id;$('wrap').style.display='';$('hint').style.display='';
  clearInterval(poll);poll=setInterval(tick,3000);tick()}
 async function tick(){const j=await (await fetch('/api/status/'+sid)).json();$('st').textContent=j.state+(j.message?' — '+j.message:'');
  if(j.state==='done'){clearInterval(poll);draw(j.lines)}if(j.state==='error')clearInterval(poll)}
-function draw(lines){drafts=lines;const box=$('lines');box.innerHTML='';
- lines.forEach(l=>{const d=document.createElement('div');d.className='row';d.dataset.n=l.n;
+function draw(lines){const box=$('lines');box.innerHTML='';lines.forEach(addRow);$('save').style.display=''}
+function addRow(l){const box=$('lines');{const d=document.createElement('div');d.className='row';d.dataset.n=l.n;
   d.innerHTML='<small>'+l.n+'</small><img src="/crop/'+sid+'/'+l.n+'.png"><input type=text dir=rtl><label><input type=checkbox class=sk> skip</label>';
   const t=d.querySelector('input[type=text]'),s=d.querySelector('.sk');t.value=l.text;s.checked=!!l.skip;
   const mark=()=>{d.classList.toggle('edited',t.value!==l.draft);d.classList.toggle('skip',s.checked)};
   t.oninput=mark;s.onchange=mark;mark();
-  t.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();const nx=d.nextElementSibling;if(nx)nx.querySelector('input[type=text]').focus()}};box.appendChild(d)});
- $('save').style.display=''}
+  t.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();const nx=d.nextElementSibling;if(nx)nx.querySelector('input[type=text]').focus()}};box.appendChild(d)}}
+let a=null;const W=()=>$('page');
+function pt(e){const r=W().getBoundingClientRect();return[Math.min(Math.max(e.clientX-r.left,0),r.width),Math.min(Math.max(e.clientY-r.top,0),r.height)]}
+$('wrap').addEventListener('pointerdown',e=>{if(!sid)return;a=pt(e);$('sel').style.display='block';e.preventDefault()});
+window.addEventListener('pointermove',e=>{if(!a)return;const b=pt(e),s=$('sel').style;s.left=Math.min(a[0],b[0])+'px';s.top=Math.min(a[1],b[1])+'px';s.width=Math.abs(a[0]-b[0])+'px';s.height=Math.abs(a[1]-b[1])+'px'});
+window.addEventListener('pointerup',async e=>{if(!a)return;const b=pt(e),k=W().naturalWidth/W().getBoundingClientRect().width,x1=Math.min(a[0],b[0])*k,x2=Math.max(a[0],b[0])*k,y1=Math.min(a[1],b[1])*k,y2=Math.max(a[1],b[1])*k;a=null;$('sel').style.display='none';
+ if(x2-x1<12||y2-y1<6)return;$('st').textContent='reading the new line…';
+ const j=await (await fetch('/api/addline',{method:'POST',body:JSON.stringify({id:sid,box:[x1,y1,x2,y2]})})).json();
+ if(j.error){$('st').textContent=j.error;return}addRow(j.line);$('save').style.display='';$('st').textContent='added line '+j.line.n;
+ const rows=document.querySelectorAll('.row');rows[rows.length-1].scrollIntoView({block:'center'});rows[rows.length-1].querySelector('input[type=text]').focus()})
 async function save(){const rows=[...document.querySelectorAll('.row')].map(d=>({n:+d.dataset.n,text:d.querySelector('input[type=text]').value,skip:d.querySelector('.sk').checked}));
  const j=await (await fetch('/api/save',{method:'POST',body:JSON.stringify({id:sid,lines:rows})})).json();$('st').textContent='saved '+j.saved+' lines for training ('+j.skipped+' skipped)'}
 (async()=>{const j=await (await fetch('/api/sessions')).json();$('recent').innerHTML=j.map(s=>'<a href="#" onclick="open_(\\''+s+'\\');return false">'+s+'</a>').join(' · ')})();
@@ -104,7 +115,17 @@ def latest_labels() -> dict[str, dict]:
     return out
 
 
-def make_handler(run_job=default_job):
+def default_draft(crop) -> str:
+    """Draft text for a hand-drawn line: the single default engine (needs the OCR worker), blank on failure."""
+    try:
+        from pipeline.ocr import _is_loop, recognize_line
+        t = recognize_line(crop).strip()
+        return "" if _is_loop(t) else t
+    except Exception:
+        return ""
+
+
+def make_handler(run_job=default_job, draft_line=default_draft):
     def work(sid: str, mode: str) -> None:
         d = SESSIONS / sid
 
@@ -186,6 +207,34 @@ def make_handler(run_job=default_job):
                 img.convert("RGB").save(SESSIONS / sid / "page.jpg", quality=95)
                 threading.Thread(target=work, args=(sid, "accurate" if mode == "accurate" else "fast"), daemon=True).start()
                 return self._json({"id": sid})
+            if u.path == "/api/addline":
+                req = json.loads(body or b"{}")
+                sid = str(req.get("id", ""))
+                d = SESSIONS / sid
+                if not ID_RE.match(sid) or not (d / "lines.json").exists():
+                    return self._json({"error": "unknown session"}, 404)
+                from PIL import Image
+                page = Image.open(d / "page.jpg")
+                try:
+                    x1, y1, x2, y2 = (float(v) for v in req["box"])
+                except (KeyError, TypeError, ValueError):
+                    return self._json({"error": "bad box"}, 400)
+                x1, x2 = max(0, min(x1, x2)), min(page.width, max(x1, x2))
+                y1, y2 = max(0, min(y1, y2)), min(page.height, max(y1, y2))
+                if x2 - x1 < 12 or y2 - y1 < 6:
+                    return self._json({"error": "box too small"}, 400)
+                crop = page.convert("RGB").crop((int(x1), int(y1), int(x2), int(y2)))
+                if crop.height < 64:  # same scaling as the detected lines: the engines were measured on ~100 px crops
+                    k = min(6.0, 96 / crop.height)
+                    crop = crop.resize((round(crop.width * k), round(crop.height * k)), Image.Resampling.LANCZOS)
+                meta = _read(d / "lines.json", [])
+                n = max((m["n"] for m in meta), default=0) + 1
+                (d / "crops").mkdir(exist_ok=True)
+                crop.save(d / "crops" / f"{n:03d}.png")
+                draft = draft_line(crop)
+                line = {"n": n, "draft": draft, "text": draft, "skip": False, "block": -1}
+                _write(d / "lines.json", meta + [line])
+                return self._json({"line": line})
             if u.path == "/api/save":
                 req = json.loads(body or b"{}")
                 sid = str(req.get("id", ""))

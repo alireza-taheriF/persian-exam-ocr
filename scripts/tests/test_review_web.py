@@ -52,3 +52,30 @@ def test_upload_edit_save_roundtrip(tmp_path, monkeypatch):
         except urllib.error.HTTPError as e:
             assert e.code == 404
     srv.shutdown()
+
+
+def test_hand_drawn_box_adds_a_line(tmp_path, monkeypatch):
+    monkeypatch.setattr(review_web, "SESSIONS", tmp_path / "sessions")
+    monkeypatch.setattr(review_web, "LABELS", tmp_path / "labels.jsonl")
+    review_web.SESSIONS.mkdir()
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), review_web.make_handler(fake_job, draft_line=lambda crop: "پیش نویس"))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    port = srv.server_address[1]
+    buf = BytesIO()
+    Image.new("RGB", (400, 300), "white").save(buf, "PNG")
+    sid = json.loads(call(port, "/api/upload?mode=fast", buf.getvalue()))["id"]
+    for _ in range(50):
+        if json.loads(call(port, f"/api/status/{sid}"))["state"] == "done":
+            break
+        time.sleep(0.1)
+    out = json.loads(call(port, "/api/addline", json.dumps({"id": sid, "box": [350, 250, 20, 200]}).encode()))
+    assert out["line"]["n"] == 3 and out["line"]["draft"] == "پیش نویس"  # box corners may come in any order
+    assert Image.open(BytesIO(call(port, f"/crop/{sid}/003.png"))).height == 96  # 50 px high -> scaled to 96
+    json.loads(call(port, "/api/save", json.dumps({"id": sid, "lines": [{"n": 3, "text": "متن درست", "skip": False}]}).encode()))
+    assert json.loads(call(port, f"/api/status/{sid}"))["lines"][2]["text"] == "متن درست"
+    try:
+        call(port, "/api/addline", json.dumps({"id": sid, "box": [0, 0, 5, 5]}).encode())
+        raise AssertionError("tiny box accepted")
+    except urllib.error.HTTPError as e:
+        assert e.code == 400
+    srv.shutdown()
