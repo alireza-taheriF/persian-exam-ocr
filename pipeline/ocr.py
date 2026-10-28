@@ -275,7 +275,7 @@ def recognize_line(line: Image.Image) -> str:
 
 
 _COUNTING_RE = re.compile(r"۱۲۳۴۵۶|۲۳۴۵۶۷|123456|234567")
-_PROMPT_ECHO = ("رونویسی کن", "داخل این تصویر")  # a model that answers with (part of) our own instruction
+_PROMPT_ECHO = ("رونویسی کن", "داخل این تصویر", "رشته خالی", "رشتهٔ خالی")  # a model that answers with (part of) our own instruction
 
 
 def _is_loop(text: str) -> bool:
@@ -292,14 +292,24 @@ def _fit_line_height(crop: Image.Image, min_h: int = 64, target_h: int = 96, max
     return crop.resize((round(crop.width * k), round(crop.height * k)), Image.Resampling.LANCZOS)
 
 
-def _split_lines(region: Image.Image) -> list[Image.Image]:
-    """Surya line detection inside a block, top to bottom (the whole block if none found)."""
+def _line_boxes(region: Image.Image) -> list[list[float]]:
+    """Surya text-line boxes inside a region, top to bottom."""
     from surya.detection import batch_text_detection
 
     from pipeline.layout import det_model, det_processor
 
-    boxes = sorted((b.bbox for b in batch_text_detection([region], det_model, det_processor)[0].bboxes),
-                   key=lambda b: b[1] + b[3])
+    return sorted((b.bbox for b in batch_text_detection([region], det_model, det_processor)[0].bboxes),
+                  key=lambda b: b[1] + b[3])
+
+
+def _looks_like_text(region: Image.Image) -> bool:
+    """Surya's layout calls big handwritten paragraphs "figure". A real figure has few wide line-shaped boxes."""
+    return sum(1 for x1, y1, x2, y2 in _line_boxes(region) if (x2 - x1) >= 3 * max(1, y2 - y1)) >= 3
+
+
+def _split_lines(region: Image.Image) -> list[Image.Image]:
+    """Surya line detection inside a block, top to bottom (the whole block if none found)."""
+    boxes = _line_boxes(region)
     w, h = region.size
     crops = [region.crop((max(0, int(x1) - _LINE_PAD), max(0, int(y1) - _LINE_PAD),
                           min(w, int(x2) + _LINE_PAD), min(h, int(y2) + _LINE_PAD))) for x1, y1, x2, y2 in boxes]
@@ -407,6 +417,15 @@ def run_ocr(original_image: np.ndarray, blocks: list[dict]) -> list[dict]:
     config_error = _validate_vlm_config() if remote else None
     if config_error:
         logger.warning("%s Text blocks will be exported as crops.", config_error)
+
+    if not remote and not config_error:
+        for blk in blocks:  # handwriting that layout mislabelled as a big "figure" would otherwise never be read
+            if blk.get("type") == "figure" and should_crop(blk):
+                try:
+                    if _looks_like_text(_crop_region(pil_image, blk["bbox"])):
+                        blk["type"] = "text"
+                except Exception as exc:
+                    logger.warning("figure check failed for %s: %s", blk["bbox"], exc)
 
     ensemble = [] if remote else _ensemble_engines()
     fused: dict[int, list[str]] = {}

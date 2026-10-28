@@ -61,3 +61,24 @@ def test_small_line_crops_are_scaled_to_trained_height():
     assert out.height == 96 and out.width == 1440 // 1  # x4.8, aspect kept
     big = Image.new("RGB", (300, 100), "white")
     assert ocr._fit_line_height(big) is big
+
+
+def test_literal_empty_string_answer_is_junk():
+    assert ocr._is_loop("رشته خالی")
+
+
+def test_big_handwriting_figure_is_rescued_as_text(monkeypatch):
+    import numpy as np
+    from PIL import Image
+    wide = [[0, i * 40, 600, i * 40 + 30] for i in range(5)]
+    monkeypatch.setattr(ocr, "_line_boxes", lambda region: wide)
+    assert ocr._looks_like_text(Image.new("RGB", (600, 300)))
+    monkeypatch.setattr(ocr, "_line_boxes", lambda region: [[0, 0, 100, 90], [0, 100, 90, 190]])
+    assert not ocr._looks_like_text(Image.new("RGB", (600, 300)))
+    # end to end through run_ocr: a large "figure" with line-shaped content gets OCR'd
+    monkeypatch.setattr(ocr, "_line_boxes", lambda region: wide)
+    monkeypatch.setattr(ocr, "recognize_line", lambda crop: "متن")
+    monkeypatch.delenv("OCR_ENSEMBLE", raising=False)
+    block = {"type": "figure", "bbox": [0, 0, 600, 400], "confidence": 0.9}
+    out = ocr.run_ocr(np.full((500, 700, 3), 255, np.uint8), [block])
+    assert out[0]["type"] == "text" and out[0]["text"] == "\n".join(["متن"] * 5)
