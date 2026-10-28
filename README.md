@@ -65,6 +65,12 @@ python3.12 -m venv .venv-kraken && .venv-kraken/bin/pip install "kraken>=7.1.0" 
 export OCR_ENSEMBLE=1      # or a comma list of engines, e.g. OCR_ENSEMBLE=qwen3vl-fa,kraken-ppocrv6
 ```
 
+**Review page (collect training data from your own sheets).** `.venv-surya/bin/python scripts/review_web.py`, then open
+http://127.0.0.1:8770 : upload a photo, get the text line by line, fix it, tick "skip" for junk lines, drag a box on the page to add a
+line that was missed, press "Save corrections". Corrections go to `dataset/review_labels.jsonl` (private, git-ignored) and
+`python -m htr_eval.lora_train` uses them. Ruled notebook paper is detected automatically (lines are cut between the printed
+rules, `pipeline/ruled.py`); other pages use layout + Surya line detection. Everything stays on this machine.
+
 Remote vision APIs are **off**: set `OCR_ALLOW_REMOTE=1` to opt in (block crops are then uploaded to `VLM_API_BASE`).
 LLM post-correction (Ollama) did not improve WER in our tests, so it is not part of the pipeline.
 

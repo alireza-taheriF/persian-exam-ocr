@@ -65,3 +65,22 @@ Full gold (168 scorable lines), same harness, strict WER / content WER (punctuat
 - The vote is the only change beating the best single engine by more than 0.05 WER. The engine combinations were chosen on gold from a handful of options, so expect a little less on new data.
 - `OCR_ENSEMBLE=1` wires the 4-engine vote into `pipeline/ocr.py` (README has the setup). Smoke test on the single fixture page (synthetic, English): 16 lines, 350 s. That checks the plumbing, not accuracy.
 - Gemini free tier is capped at 20 requests/day per model, so it was only usable for small tests. Claude vision-read labels audited at 4/100 lines changed (CER 0.0089 vs the reviewer), with the caveat that review took a median 1.1 s per line.
+
+## Update 2026-10-28: real pages and the line finder
+Real pages (two phone photos of a ruled notebook, 13 reference lines I could read confidently; CER of each reference line against its
+best-matching output line, so it measures reading and ignores ordering):
+
+| Pipeline | best-match CER |
+|---|---|
+| Surya lines + qwen3vl-fa (original) | 0.710 |
+| + big handwriting "figure" blocks rescued as text | 0.652 |
+| 4-engine vote on Surya lines | 0.545 |
+| Lines cut between the printed rules + qwen3vl-fa | 0.532 |
+| same crops + gemma3:12b | 0.365 |
+| same crops + qwen3-vl:8b-instruct | 0.352 |
+| **same crops + 3-engine vote** | **0.313** |
+
+- Only 2-4 of the 13 reference lines were cut into usable lines by Surya on notebook paper (margin numbers and printed rules win). Cutting along the rules fixes most of that.
+- On this mixed English/Persian notebook gemma3:12b and qwen3-vl:8b are far better than qwen3vl-fa (the Persian-only model).
+- Caveats: 13 reference lines read by me, two pages of one notebook; the exam sheets (unruled, 480 px photos) have no ground truth, only a valid-word proxy (68-66% single, 82-85% vote).
+- Surya 2 as a line detector was not tested (PyPI mirror timed out after 45 min).
