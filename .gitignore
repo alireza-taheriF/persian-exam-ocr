@@ -42,3 +42,6 @@ debug_*.png
 htr_eval/models/
 htr_eval/lora/
 .venv-rapid/
+test_pages_local/
+review_data/
+dataset/review_labels.jsonl

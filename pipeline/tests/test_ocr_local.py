@@ -82,3 +82,15 @@ def test_big_handwriting_figure_is_rescued_as_text(monkeypatch):
     block = {"type": "figure", "bbox": [0, 0, 600, 400], "confidence": 0.9}
     out = ocr.run_ocr(np.full((500, 700, 3), 255, np.uint8), [block])
     assert out[0]["type"] == "text" and out[0]["text"] == "\n".join(["متن"] * 5)
+
+
+def test_read_lines_returns_crops_with_draft_text_and_blanks_junk(monkeypatch):
+    import numpy as np
+    from PIL import Image
+    monkeypatch.setattr(ocr, "_line_boxes", lambda region: [[0, 0, 300, 30], [0, 40, 300, 70]])
+    answers = iter(["سلام دنیا", "۱۶۲۴۳۵۲۶۳" * 3])
+    monkeypatch.setattr(ocr, "recognize_line", lambda crop: next(answers))
+    monkeypatch.delenv("OCR_ENSEMBLE", raising=False)
+    block = {"type": "text", "bbox": [0, 0, 300, 80], "confidence": 0.9}
+    lines = ocr.read_lines(np.full((100, 320, 3), 255, np.uint8), [block])
+    assert [l["text"] for l in lines] == ["سلام دنیا", ""] and all(isinstance(l["crop"], Image.Image) for l in lines)

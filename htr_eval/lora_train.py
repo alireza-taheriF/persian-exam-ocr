@@ -55,6 +55,11 @@ def load_data() -> tuple[list[dict], list[dict]]:
         else:
             by_path[p] = {"image_path": p, "text": r["text"], "source_document": r["source_document"], "src": "human"}
     rows = [{**r, "page": page.get(r["image_path"]) or r["image_path"]} for r in by_path.values()]
+    review = ROOT / "dataset" / "review_labels.jsonl"  # lines corrected in scripts/review_web.py; last save of a line wins
+    if review.exists():
+        last = {r["image_path"]: r for r in load_jsonl(review)}
+        rows += [{"image_path": r["image_path"], "text": r["text"], "source_document": r["source_document"], "src": "human",
+                  "page": r["session"]} for r in last.values() if not r["skip"] and r["text"].strip() and (ROOT / r["image_path"]).exists()]
     assert not [r for r in rows if r["source_document"] in gold_docs], "gold document in training data"
     ext = ROOT / "dataset" / "external" / "dastkhat" / "rows.jsonl"
     if DASTKHAT and ext.exists():  # public multi-writer data; `page` = writer, so validation is writer-held-out

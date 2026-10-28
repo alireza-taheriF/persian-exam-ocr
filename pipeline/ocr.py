@@ -319,6 +319,40 @@ def _split_lines(region: Image.Image) -> list[Image.Image]:
 _ENSEMBLE_DEFAULT = "ollama-vision:gemma3:12b,qwen3vl-fa,ollama-vision:qwen3-vl:8b-instruct,kraken-ppocrv6"
 
 
+def _rescue_figures(blocks: list[dict], pil_image: Image.Image) -> None:
+    """Handwriting that layout mislabelled as a big "figure" would otherwise never be read: relabel it as text."""
+    for blk in blocks:
+        if blk.get("type") == "figure" and should_crop(blk):
+            try:
+                if _looks_like_text(_crop_region(pil_image, blk["bbox"])):
+                    blk["type"] = "text"
+            except Exception as exc:
+                logger.warning("figure check failed for %s: %s", blk["bbox"], exc)
+
+
+def read_lines(original_image: np.ndarray, blocks: list[dict], engines: list[str] | None = None) -> list[dict]:
+    """Every text line of a page in reading order, for the review page: [{"block", "crop" (PIL), "text" (draft)}].
+
+    engines=None follows OCR_ENSEMBLE (unset = the single default engine); a list forces that vote.
+    Junk (loops, prompt echoes, empty answers) becomes an empty draft, never wrong text presented as correct."""
+    pil_image = _to_pil_rgb(original_image)
+    _rescue_figures(blocks, pil_image)
+    pending = [(i, _split_lines(_crop_region(pil_image, b["bbox"]))) for i, b in enumerate(blocks)
+               if not should_crop(b) and _wants_ocr(b)]
+    crops = [c for _, cs in pending for c in cs]
+    use = _ensemble_engines() if engines is None else engines
+    if use:
+        texts = _ensemble_lines(crops, use) if crops else []
+    else:
+        texts = ["" if _is_loop(t) else t.strip() for t in map(recognize_line, crops)]
+    out, k = [], 0
+    for i, cs in pending:
+        for c in cs:
+            out.append({"block": i, "crop": c, "text": texts[k]})
+            k += 1
+    return out
+
+
 def _ensemble_engines() -> list[str]:
     """OCR_ENSEMBLE=1 -> the measured default set; =a,b,c -> that list; unset/0 -> single engine (OCR_ENGINE)."""
     v = os.environ.get("OCR_ENSEMBLE", "").strip()
@@ -419,13 +453,7 @@ def run_ocr(original_image: np.ndarray, blocks: list[dict]) -> list[dict]:
         logger.warning("%s Text blocks will be exported as crops.", config_error)
 
     if not remote and not config_error:
-        for blk in blocks:  # handwriting that layout mislabelled as a big "figure" would otherwise never be read
-            if blk.get("type") == "figure" and should_crop(blk):
-                try:
-                    if _looks_like_text(_crop_region(pil_image, blk["bbox"])):
-                        blk["type"] = "text"
-                except Exception as exc:
-                    logger.warning("figure check failed for %s: %s", blk["bbox"], exc)
+        _rescue_figures(blocks, pil_image)
 
     ensemble = [] if remote else _ensemble_engines()
     fused: dict[int, list[str]] = {}
