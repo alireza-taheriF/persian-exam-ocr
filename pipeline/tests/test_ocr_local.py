@@ -94,3 +94,15 @@ def test_read_lines_returns_crops_with_draft_text_and_blanks_junk(monkeypatch):
     block = {"type": "text", "bbox": [0, 0, 300, 80], "confidence": 0.9}
     lines = ocr.read_lines(np.full((100, 320, 3), 255, np.uint8), [block])
     assert [l["text"] for l in lines] == ["سلام دنیا", ""] and all(isinstance(l["crop"], Image.Image) for l in lines)
+
+
+def test_read_ruled_lines_uses_the_rule_finder_and_falls_back(monkeypatch):
+    import numpy as np
+    import pipeline.ruled as ruled
+    page = np.full((300, 400, 3), 255, np.uint8)
+    monkeypatch.setattr(ruled, "find_ruled_lines", lambda rgb: None)
+    assert ocr.read_ruled_lines(page, engines=[]) is None  # not ruled: caller falls back to Surya
+    monkeypatch.setattr(ruled, "find_ruled_lines", lambda rgb: [(10, 20, 300, 60), (10, 90, 300, 130)])
+    monkeypatch.setattr(ocr, "recognize_line", lambda crop: "متن")
+    out = ocr.read_ruled_lines(page, engines=[])
+    assert [l["text"] for l in out] == ["متن", "متن"] and all(l["crop"].height >= 64 for l in out)

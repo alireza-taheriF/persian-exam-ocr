@@ -83,13 +83,19 @@ def default_job(page: Path, mode: str, report) -> list[dict]:
     import cv2
 
     from pipeline.layout import detect_blocks
-    from pipeline.ocr import read_lines
+    from pipeline.ocr import read_lines, read_ruled_lines
     from pipeline.preprocess import enhance_page_rgb
-    rgb = enhance_page_rgb(cv2.cvtColor(cv2.imread(str(page)), cv2.COLOR_BGR2RGB))
+    raw = cv2.cvtColor(cv2.imread(str(page)), cv2.COLOR_BGR2RGB)
+    engines = _vote() if mode == "accurate" else []
+    report("layout", "looking for printed rules (notebook paper)")
+    ruled = read_ruled_lines(raw, engines=engines)
+    if ruled is not None:
+        return ruled
+    rgb = enhance_page_rgb(raw)
     report("layout", "finding text blocks")
     blocks = detect_blocks(rgb)
     report("ocr", f"{len(blocks)} blocks; reading lines ({'4-engine vote' if mode == 'accurate' else '1 engine'})")
-    return read_lines(rgb, blocks, engines=_vote() if mode == "accurate" else [])
+    return read_lines(rgb, blocks, engines=engines)
 
 
 def _vote() -> list[str]:

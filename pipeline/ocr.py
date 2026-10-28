@@ -353,6 +353,22 @@ def read_lines(original_image: np.ndarray, blocks: list[dict], engines: list[str
     return out
 
 
+def read_ruled_lines(rgb: np.ndarray, engines: list[str] | None = None) -> list[dict] | None:
+    """Review-page path for ruled notebook paper: cut the lines between the printed rules (pipeline/ruled.py) and read them.
+    Returns None when the page is not evenly ruled, so the caller falls back to layout + Surya line detection."""
+    from pipeline.ruled import find_ruled_lines
+    boxes = find_ruled_lines(rgb)
+    if boxes is None:
+        return None
+    page = Image.fromarray(rgb)
+    pad = _LINE_PAD
+    crops = [_fit_line_height(page.crop((max(0, x1 - pad), max(0, y1 - pad), min(page.width, x2 + pad), min(page.height, y2 + pad))))
+             for x1, y1, x2, y2 in boxes]
+    use = _ensemble_engines() if engines is None else engines
+    texts = _ensemble_lines(crops, use) if use else ["" if _is_loop(t) else t.strip() for t in map(recognize_line, crops)]
+    return [{"block": -2, "crop": c, "text": t} for c, t in zip(crops, texts)]
+
+
 def _ensemble_engines() -> list[str]:
     """OCR_ENSEMBLE=1 -> the measured default set; =a,b,c -> that list; unset/0 -> single engine (OCR_ENGINE)."""
     v = os.environ.get("OCR_ENSEMBLE", "").strip()
