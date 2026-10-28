@@ -45,3 +45,6 @@ htr_eval/lora/
 test_pages_local/
 review_data/
 dataset/review_labels.jsonl
+.venv-surya2/
+colab_bundle.zip
+colab/_stage/
