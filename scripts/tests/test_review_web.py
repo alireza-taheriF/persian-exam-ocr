@@ -79,3 +79,25 @@ def test_hand_drawn_box_adds_a_line(tmp_path, monkeypatch):
     except urllib.error.HTTPError as e:
         assert e.code == 400
     srv.shutdown()
+
+
+def test_export_report_has_crops_drafts_and_corrections(tmp_path, monkeypatch):
+    monkeypatch.setattr(review_web, "SESSIONS", tmp_path / "sessions")
+    monkeypatch.setattr(review_web, "LABELS", tmp_path / "labels.jsonl")
+    review_web.SESSIONS.mkdir()
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), review_web.make_handler(fake_job))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    port = srv.server_address[1]
+    buf = BytesIO()
+    Image.new("RGB", (50, 50), "white").save(buf, "PNG")
+    sid = json.loads(call(port, "/api/upload?mode=accurate", buf.getvalue()))["id"]
+    for _ in range(50):
+        if json.loads(call(port, f"/api/status/{sid}"))["state"] == "done":
+            break
+        time.sleep(0.1)
+    call(port, "/api/save", json.dumps({"id": sid, "lines": [{"n": 1, "text": "سلام جهان", "skip": False}, {"n": 2, "text": "", "skip": True}]}).encode())
+    html = call(port, f"/export/{sid}").decode()
+    assert "سلام دنیا" in html and "سلام جهان" in html and "data:image/png;base64" in html  # draft, correction, crop
+    assert "<b>1</b> of them corrected" in html and "4-engine word vote" in html
+    assert "35.9%" in html  # the honest measured numbers travel with the report
+    srv.shutdown()

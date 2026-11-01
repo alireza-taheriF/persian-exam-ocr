@@ -39,9 +39,10 @@ PAGE = """<!doctype html><meta charset=utf-8><title>Review</title>
 <h2>Review a sheet</h2>
 <div id=bar>
  <input type=file id=f accept="image/*">
- <select id=mode><option value=fast>fast (1 engine, ~3 s/line)</option><option value=accurate>accurate (4-engine vote, ~25 s/line)</option></select>
+ <select id=mode><option value=accurate>accurate (4-engine vote, ~25 s/line)</option><option value=fast>fast (1 engine, ~3 s/line)</option></select>
  <button onclick=up()>Read</button> <span id=st></span>
  <button id=save style="display:none" onclick=save()>Save corrections</button>
+ <a id=exp style="display:none" target=_blank>report for the professor</a>
 </div>
 <div id=recent></div>
 <p id=hint style="display:none"><small>Missed a line? Drag a box around it on the page below: it is added to the list with a draft you can fix.</small></p>
@@ -73,7 +74,7 @@ window.addEventListener('pointerup',async e=>{if(!a)return;const b=pt(e),k=W().n
  if(j.error){$('st').textContent=j.error;return}addRow(j.line);$('save').style.display='';$('st').textContent='added line '+j.line.n;
  const rows=document.querySelectorAll('.row');rows[rows.length-1].scrollIntoView({block:'center'});rows[rows.length-1].querySelector('input[type=text]').focus()})
 async function save(){const rows=[...document.querySelectorAll('.row')].map(d=>({n:+d.dataset.n,text:d.querySelector('input[type=text]').value,skip:d.querySelector('.sk').checked}));
- const j=await (await fetch('/api/save',{method:'POST',body:JSON.stringify({id:sid,lines:rows})})).json();$('st').textContent='saved '+j.saved+' lines for training ('+j.skipped+' skipped)'}
+ const j=await (await fetch('/api/save',{method:'POST',body:JSON.stringify({id:sid,lines:rows})})).json();$('st').textContent='saved '+j.saved+' lines for training ('+j.skipped+' skipped)';$('exp').href='/export/'+sid;$('exp').style.display=''}
 (async()=>{const j=await (await fetch('/api/sessions')).json();$('recent').innerHTML=j.map(s=>'<a href="#" onclick="open_(\\''+s+'\\');return false">'+s+'</a>').join(' · ')})();
 </script>"""
 
@@ -131,6 +132,49 @@ def default_draft(crop) -> str:
         return ""
 
 
+def build_export(sid: str) -> str:
+    """One self-contained HTML report: the sheet, then per line the crop, the OCR draft and the corrected text."""
+    import base64
+    from html import escape
+    from io import BytesIO
+
+    from PIL import Image
+    d = SESSIONS / sid
+    meta, saved = _read(d / "meta.json", {}), latest_labels()
+    lines = _read(d / "lines.json", [])
+    page = Image.open(d / "page.jpg").convert("RGB")
+    page.thumbnail((1000, 1000))
+    buf = BytesIO()
+    page.save(buf, "JPEG", quality=85)
+    rows, edited, kept = [], 0, 0
+    for l in lines:
+        r = saved.get(f"review_data/sessions/{sid}/crops/{l['n']:03d}.png")
+        text, skip = (r["text"], bool(r.get("skip"))) if r else (l["text"], l["skip"])
+        if skip:
+            continue
+        kept += 1
+        changed = text.strip() != l["draft"].strip()
+        edited += changed
+        img = base64.b64encode((d / "crops" / f"{l['n']:03d}.png").read_bytes()).decode()
+        rows.append(f"<tr class='{'ed' if changed else ''}'><td>{l['n']}</td><td><img src='data:image/png;base64,{img}'></td>"
+                    f"<td dir=rtl>{escape(l['draft'])}</td><td dir=rtl>{escape(text)}</td></tr>")
+    engine = "4-engine word vote (gemma3:12b, qwen3-vl:8b, qwen3vl-fa, kraken)" if meta.get("mode") == "accurate" else "single engine (qwen3vl-fa)"
+    return f"""<!doctype html><meta charset=utf-8><title>OCR report {sid}</title>
+<style>body{{font:15px system-ui;max-width:1100px;margin:20px auto;padding:0 16px}}table{{border-collapse:collapse;width:100%}}
+td,th{{border:1px solid #ccc;padding:6px;vertical-align:middle}}td img{{max-width:100%}}tr.ed td:last-child{{background:#fff3c4}}th{{background:#eee}}
+.note{{background:#f4f4f4;padding:10px 14px;border-radius:6px;font-size:14px}}</style>
+<h2>OCR report for one handwritten sheet</h2>
+<p>Session {sid}, read {escape(str(meta.get('created', '')))} with: <b>{engine}</b>. All processing ran locally on one Mac.<br>
+{kept} lines kept, <b>{edited}</b> of them corrected by a person (highlighted).</p>
+<img src='data:image/jpeg;base64,{base64.b64encode(buf.getvalue()).decode()}' style='max-width:50%'>
+<table><tr><th>#</th><th>line image</th><th>OCR draft</th><th>corrected text</th></tr>{''.join(rows)}</table>
+<div class=note><b>How good is the OCR draft? (measured, not promised)</b><br>
+On 168 hand-labelled lecture-note lines (the gold test set) the 5-engine word vote reaches word accuracy 35.9% / character error rate 0.30;
+the single default engine 25.7% / 0.37. On 13 lines read by hand from two ruled notebook pages, cutting along the printed rules and voting
+over 3 engines gave a character error rate of 0.31 (about 69% of characters right; most words still need correction). Corrected lines
+are stored to retrain the model.</div>"""
+
+
 def make_handler(run_job=default_job, draft_line=default_draft):
     def work(sid: str, mode: str) -> None:
         d = SESSIONS / sid
@@ -178,6 +222,9 @@ def make_handler(run_job=default_job, draft_line=default_draft):
                     return self._send(200, (d / "page.jpg").read_bytes(), "image/jpeg")
                 if parts[0] == "crop" and len(parts) == 3 and re.fullmatch(r"\d{3}\.png", parts[2]) and (d / "crops" / parts[2]).exists():
                     return self._send(200, (d / "crops" / parts[2]).read_bytes(), "image/png")
+            if len(parts) == 2 and parts[0] == "export" and ID_RE.match(parts[1]):
+                if (SESSIONS / parts[1] / "lines.json").exists():
+                    return self._send(200, build_export(parts[1]).encode(), "text/html; charset=utf-8")
             if parts[:2] == ["api", "status"] and len(parts) == 3 and ID_RE.match(parts[2]):
                 d = SESSIONS / parts[2]
                 st = _read(d / "status.json", {"state": "unknown", "message": ""})
@@ -209,9 +256,11 @@ def make_handler(run_job=default_job, draft_line=default_draft):
                 except Exception:
                     return self._json({"error": "not an image"}, 400)
                 sid = time.strftime("%Y%m%d%H%M%S") + "-" + uuid.uuid4().hex[:4]
+                mode = "accurate" if mode == "accurate" else "fast"
                 (SESSIONS / sid).mkdir(parents=True)
                 img.convert("RGB").save(SESSIONS / sid / "page.jpg", quality=95)
-                threading.Thread(target=work, args=(sid, "accurate" if mode == "accurate" else "fast"), daemon=True).start()
+                _write(SESSIONS / sid / "meta.json", {"mode": mode, "created": time.strftime("%Y-%m-%d %H:%M")})
+                threading.Thread(target=work, args=(sid, mode), daemon=True).start()
                 return self._json({"id": sid})
             if u.path == "/api/addline":
                 req = json.loads(body or b"{}")
