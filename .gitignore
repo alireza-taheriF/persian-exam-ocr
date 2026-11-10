@@ -36,15 +36,29 @@ trocr_training.zip
 # Node (freellmapi — separate repo)
 freellmapi/
 
-# Debug
-debug_*.png
+# Virtualenvs
+.venv/
 .venv-kraken/
+.venv-rapid/
+.venv-surya2/
+.venv-qwen/
+.venv-surya/
+.claude/
+
+# Runtime data & models
+/data/
+dataset/external/
+colab_bundle/
+colab_bundle.zip
+colab/_stage/
 htr_eval/models/
 htr_eval/lora/
-.venv-rapid/
+htr_eval/lora_backup_v1/
+htr_eval/lora_dk/
+training/lora/
+
+# Debug
+debug_*.png
 test_pages_local/
 review_data/
 dataset/review_labels.jsonl
-.venv-surya2/
-colab_bundle.zip
-colab/_stage/

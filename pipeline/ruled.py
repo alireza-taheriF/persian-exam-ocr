@@ -71,20 +71,35 @@ def find_ruled_lines(rgb: np.ndarray) -> list[tuple[int, int, int, int]] | None:
     near = [abs(g / spacing - round(g / spacing)) <= 0.2 and round(g / spacing) >= 1 for g in gaps]  # a faint rule may be missing
     if float(np.mean(near)) < 0.6:
         return None  # not evenly ruled
-    x1, x2 = int(gray.shape[1] * CROP_X[0]), int(gray.shape[1] * CROP_X[1])
-    # ink = clearly darker than its surroundings (faint printed rules and paper texture stay below the margin)
+    x1, x2 = int(gray.shape[1] * 0.04), int(gray.shape[1] * 0.90)
     background = cv2.medianBlur(gray, 51)
-    ink = ((background.astype(np.int16) - gray.astype(np.int16)) > 40).astype(np.uint8) * 255
+    ink = ((background.astype(np.int16) - gray.astype(np.int16)) > 35).astype(np.uint8) * 255
     ink = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8))
-    boxes = []
-    pad = int(spacing * 0.35)  # ascenders cross the rule above; descenders dip below the rule
+    
+    all_bands = []
     for top, bottom in zip(rules[:-1], rules[1:]):
-        y1, y2 = max(0, top - pad), min(gray.shape[0], bottom + pad // 2)
-        band = ink[top + 2:bottom - 2, x1:x2]
-        if band.size == 0 or band.mean() / 255 < 0.004:  # empty band
+        gap = bottom - top
+        if gap > 1.8 * spacing:
+            n_sub = int(round(gap / spacing))
+            sub_step = gap / n_sub
+            for k in range(n_sub):
+                all_bands.append((int(top + k * sub_step), int(top + (k + 1) * sub_step)))
+        else:
+            all_bands.append((top, bottom))
+
+    boxes = []
+    pad = int(spacing * 0.25)
+    for top, bottom in all_bands:
+        y1, y2 = max(0, top - pad), min(gray.shape[0], bottom + pad)
+        band = ink[top + 1:bottom - 1, x1:x2]
+        if band.size == 0 or band.mean() / 255 < 0.005:  # empty band
             continue
         ys, xs = np.where(ink[y1:y2, x1:x2] > 0)
         if len(xs) == 0:
             continue
-        boxes.append((x1 + int(xs.min()), y1 + int(ys.min()), x1 + int(xs.max()), y1 + int(ys.max())))
+        min_x = max(x1, x1 + int(xs.min()) - 4)
+        max_x = min(x2, x1 + int(xs.max()) + 4)
+        min_y = max(0, y1 + int(ys.min()) - 2)
+        max_y = min(gray.shape[0], y1 + int(ys.max()) + 2)
+        boxes.append((min_x, min_y, max_x, max_y))
     return boxes or None

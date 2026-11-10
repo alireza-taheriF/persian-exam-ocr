@@ -79,11 +79,13 @@ def _get_api_key() -> str:
 
 
 def _remote_enabled() -> bool:
-    return os.environ.get("OCR_ALLOW_REMOTE", "").strip() == "1"
+    return os.environ.get("OCR_ALLOW_REMOTE", "").strip() == "1" or bool(os.environ.get("GEMINI_API_KEY"))
 
 
 def _validate_vlm_config() -> str | None:
     """Return an error message when the remote VLM API is off or not configured."""
+    if os.environ.get("GEMINI_API_KEY"):
+        return None
     if not _remote_enabled():
         return "Remote VLM is off: set OCR_ALLOW_REMOTE=1 to opt in (images then leave this machine)."
     api_key = _get_api_key()
@@ -193,46 +195,84 @@ def _prepare_ocr_region(region: Image.Image) -> Image.Image:
     return region.resize(new_size, Image.Resampling.LANCZOS)
 
 
-@retry(
-    retry=retry_if_exception_type(RateLimitError),
-    stop=stop_after_attempt(6),
-    wait=wait_exponential(multiplier=2, min=4, max=60),
-)
 def extract_text_with_vlm(base64_image: str) -> str:
     """
-    Send a base64-encoded image to the configured VLM API and return extracted text.
-
-    Reads VLM_API_BASE, VLM_API_KEY, and optional VLM_MODEL from the environment.
+    Send a base64-encoded image to Gemini vision, OpenAI-compatible VLM, or local Ollama vision.
     """
-    client = _get_vlm_client()
-    model = os.environ.get("VLM_MODEL", "deepseek-chat")
+    gemini_key = os.environ.get("GEMINI_API_KEY")
+    if gemini_key:
+        import requests
+        for model in ["gemini-3.5-flash-lite", "gemini-3.5-flash", "gemini-flash-latest"]:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
+            payload = {
+                "contents": [{
+                    "parts": [
+                        {"text": _SYSTEM_PROMPT + "\n" + _USER_PROMPT},
+                        {"inline_data": {"mime_type": "image/png", "data": base64_image}}
+                    ]
+                }],
+                "generationConfig": {"temperature": 0}
+            }
+            try:
+                r = requests.post(url, json=payload, timeout=30)
+                if r.status_code == 200:
+                    data = r.json()
+                    parts = (data.get("candidates") or [{}])[0].get("content", {}).get("parts", [])
+                    res = "".join(p.get("text", "") for p in parts).strip()
+                    if res:
+                        return res
+            except Exception as e:
+                logger.warning("Gemini model %s error: %s", model, e)
 
-    response = client.chat.completions.create(
-        model=model,
-        temperature=0,
-        messages=[
-            {"role": "system", "content": _SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "image_url",
-                        "image_url": {
-                            "url": f"data:image/png;base64,{base64_image}",
+    # Next try OpenAI-compatible VLM
+    try:
+        client = _get_vlm_client()
+        model = os.environ.get("VLM_MODEL", "gpt-5.6-sol")
+        response = client.chat.completions.create(
+            model=model,
+            temperature=0,
+            messages=[
+                {"role": "system", "content": _SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image_url",
+                            "image_url": {
+                                "url": f"data:image/png;base64,{base64_image}",
+                            },
                         },
-                    },
-                    {"type": "text", "text": _USER_PROMPT},
-                ],
-            },
-        ],
-    )
+                        {"type": "text", "text": _USER_PROMPT},
+                    ],
+                },
+            ],
+            timeout=30,
+        )
+        if response.choices and response.choices[0].message:
+            txt = _message_content_to_text(response.choices[0].message.content)
+            if txt:
+                return txt
+    except Exception as exc:
+        logger.warning("OpenAI-compatible VLM failed: %s", exc)
 
-    if not response.choices:
-        return ""
-    message = response.choices[0].message
-    if message is None:
-        return ""
-    return _message_content_to_text(message.content)
+    # Fallback to local Ollama Vision
+    try:
+        import requests
+        base = os.environ.get("CORRECTOR_BASE_URL", "http://localhost:11434").rstrip("/")
+        body = {
+            "model": "qwen3-vl:8b-instruct",
+            "messages": [{"role": "user", "content": _SYSTEM_PROMPT + "\n" + _USER_PROMPT, "images": [base64_image]}],
+            "stream": False,
+            "think": False,
+            "options": {"temperature": 0}
+        }
+        r = requests.post(f"{base}/api/chat", json=body, timeout=45)
+        if r.status_code == 200:
+            return r.json()["message"]["content"].strip()
+    except Exception as exc:
+        logger.warning("Local Ollama vision failed: %s", exc)
+
+    return ""
 
 
 def _python_for(engine: str | None) -> str:
@@ -309,6 +349,8 @@ def _looks_like_text(region: Image.Image) -> bool:
 
 def _split_lines(region: Image.Image) -> list[Image.Image]:
     """Surya line detection inside a block, top to bottom (the whole block if none found)."""
+    if region.height <= 85:
+        return [_fit_line_height(region)]
     boxes = _line_boxes(region)
     w, h = region.size
     crops = [region.crop((max(0, int(x1) - _LINE_PAD), max(0, int(y1) - _LINE_PAD),
@@ -323,11 +365,13 @@ def _rescue_figures(blocks: list[dict], pil_image: Image.Image) -> None:
     """Handwriting that layout mislabelled as a big "figure" would otherwise never be read: relabel it as text."""
     for blk in blocks:
         if blk.get("type") == "figure" and should_crop(blk):
-            try:
-                if _looks_like_text(_crop_region(pil_image, blk["bbox"])):
-                    blk["type"] = "text"
-            except Exception as exc:
-                logger.warning("figure check failed for %s: %s", blk["bbox"], exc)
+            x1, y1, x2, y2 = blk["bbox"]
+            if (x2 - x1) > 200 and (y2 - y1) > 100:
+                try:
+                    if _looks_like_text(_crop_region(pil_image, blk["bbox"])):
+                        blk["type"] = "text"
+                except Exception as exc:
+                    logger.warning("figure check failed for %s: %s", blk["bbox"], exc)
 
 
 def read_lines(original_image: np.ndarray, blocks: list[dict], engines: list[str] | None = None) -> list[dict]:
@@ -474,7 +518,7 @@ def run_ocr(original_image: np.ndarray, blocks: list[dict]) -> list[dict]:
     ensemble = [] if remote else _ensemble_engines()
     fused: dict[int, list[str]] = {}
     if ensemble and not config_error:
-        pending = [(i, _split_lines(_crop_region(pil_image, b["bbox"]))) for i, b in enumerate(blocks)
+        pending = [(i, [_fit_line_height(_crop_region(pil_image, b["bbox"]))] if b.get("is_line") else _split_lines(_crop_region(pil_image, b["bbox"]))) for i, b in enumerate(blocks)
                    if not should_crop(b) and _wants_ocr(b)]
         flat = [c for _, crops in pending for c in crops]
         texts = _ensemble_lines(flat, ensemble) if flat else []
@@ -512,8 +556,18 @@ def run_ocr(original_image: np.ndarray, blocks: list[dict]) -> list[dict]:
             elif ensemble:
                 text = "\n".join(t for t in fused[index] if t.strip())
             else:
-                lines = map(recognize_line, _split_lines(region))
+                line_crops = [_fit_line_height(region)] if block.get("is_line") else _split_lines(region)
+                lines = map(recognize_line, line_crops)
                 text = "\n".join(t for t in lines if t.strip() and not _is_loop(t))
+
+            if text and os.environ.get("OCR_POST_CORRECT", "1") == "1":
+                try:
+                    from pipeline.corrector import correct_lines
+                    block_lines = [l for l in text.split("\n") if l.strip()]
+                    if block_lines:
+                        text = "\n".join(correct_lines(block_lines))
+                except Exception as corr_exc:
+                    logger.warning("Post-correction skipped: %s", corr_exc)
 
             if _is_illegible_text(text):
                 logger.warning("VLM returned empty or short text for block %s", block["bbox"])

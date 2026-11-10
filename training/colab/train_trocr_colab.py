@@ -35,9 +35,9 @@ from transformers import (
 # CONFIG — edit paths if needed
 # ═══════════════════════════════════════════════════════════════════════════════
 
-ZIP_PATH = Path("/content/drive/MyDrive/exam-ocr/trocr_training.zip")
+ZIP_PATH = Path("/content/trocr_training.zip") if Path("/content/trocr_training.zip").exists() else Path("/content/drive/MyDrive/exam-ocr/trocr_training.zip")
 WORK_DIR = Path("/content/exam-ocr")
-OUTPUT_DIR = Path("/content/drive/MyDrive/exam-ocr/trocr-fa-exam-v1")
+OUTPUT_DIR = Path("/content/trocr-fa-exam-v1")
 CHECKPOINT_DIR = Path("/content/trocr-checkpoints")
 
 BASE_MODEL = "microsoft/trocr-base-handwritten"
@@ -226,8 +226,8 @@ def main() -> None:
         print("GPU:", torch.cuda.get_device_name(0), f"({gpu_mem_gb:.1f} GB)")
         if gpu_mem_gb >= 40:
             batch_size, grad_accum, max_len = 8, 2, 128
-        elif gpu_mem_gb >= 22:
-            batch_size, grad_accum, max_len = 4, 2, 128
+        elif gpu_mem_gb >= 12:
+            batch_size, grad_accum, max_len = 4, 4, 96
         model.cuda()
     print(f"Effective batch: {batch_size} x {grad_accum} = {batch_size * grad_accum}")
 
@@ -245,11 +245,11 @@ def main() -> None:
         warmup_steps=WARMUP_STEPS,
         weight_decay=0.01,
         eval_strategy="steps",
-        eval_steps=500,
+        eval_steps=250,
         save_strategy="steps",
-        save_steps=500,
+        save_steps=250,
         save_total_limit=2,
-        logging_steps=50,
+        logging_steps=25,
         load_best_model_at_end=True,
         metric_for_best_model="eval_loss",
         greater_is_better=False,
@@ -268,7 +268,10 @@ def main() -> None:
         train_dataset=train_ds,
         eval_dataset=val_ds,
         data_collator=collate_fn,
-        callbacks=[EarlyStoppingCallback(early_stopping_patience=3)],
+        callbacks=[
+            EarlyStoppingCallback(early_stopping_patience=4),
+            CERCallback(val_records, processor, WORK_DIR, max_samples=50),
+        ],
     )
     trainer.train()
 

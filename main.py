@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import uuid
@@ -24,6 +25,7 @@ import pypdfium2 as pdfium
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
 from pipeline.export import export_to_word
 from pipeline.layout import detect_blocks
@@ -182,15 +184,62 @@ def _run_pipeline_for_paths(image_paths: list[Path], job_id: str) -> list[dict[s
         page_rgb = enhance_page_rgb(original_rgb)
 
         _update_job(job_id, step=f"detecting_layout_page_{index}")
-        blocks = detect_blocks(page_rgb)
-        print(f"[page {index}] layout blocks detected: {len(blocks)}")
+        from pipeline.ruled import find_ruled_lines
+        ruled_boxes = find_ruled_lines(page_rgb)
+        if ruled_boxes and len(ruled_boxes) >= 6:
+            print(f"[page {index}] Ruled notebook detected ({len(ruled_boxes)} lines). Using geometric ruled router.")
+            from pipeline.ocr import _remote_enabled, extract_text_with_vlm, _pil_to_base64, _to_pil_rgb
+            from PIL import Image
+            blocks = []
+            if _remote_enabled():
+                try:
+                    page_pil = _to_pil_rgb(page_rgb)
+                    h_p, w_p = page_rgb.shape[:2]
+                    interior = page_pil.crop((int(w_p * 0.03), int(h_p * 0.04), int(w_p * 0.96), int(h_p * 0.98)))
+                    v_text = extract_text_with_vlm(_pil_to_base64(interior))
+                    v_lines = [l.strip() for l in v_text.splitlines() if l.strip() and not l.strip().startswith("```")]
+                    if v_lines:
+                        try:
+                            from pipeline.corrector import correct_lines
+                            v_lines = correct_lines(v_lines)
+                        except Exception as c_exc:
+                            print(f"[page {index}] corrector notice: {c_exc}")
+                        for b_idx, l_text in enumerate(v_lines):
+                            blocks.append({
+                                "index": b_idx + 1,
+                                "type": "text",
+                                "bbox": [0, b_idx * 40, w_p, (b_idx + 1) * 40],
+                                "crop_image": None,
+                                "text": l_text,
+                                "illegible": False,
+                                "is_line": True,
+                            })
+                except Exception as vlm_exc:
+                    print(f"[page {index}] contextual vision fallback to line crops: {vlm_exc}")
 
-        _update_job(job_id, step=f"running_ocr_page_{index}")
-        try:
-            blocks = run_ocr(page_rgb, blocks)
-        except Exception as exc:
-            _log_error(f"OCR step failed for job {job_id}", exc)
-            raise HTTPException(status_code=500, detail=f"OCR failed: {exc}") from exc
+            if not blocks:
+                for b_idx, box in enumerate(ruled_boxes):
+                    blocks.append({
+                        "index": b_idx + 1,
+                        "type": "text",
+                        "bbox": list(box),
+                        "crop_image": None,
+                        "text": None,
+                        "illegible": False,
+                        "is_line": True,
+                    })
+                _update_job(job_id, step=f"running_ocr_page_{index}")
+                blocks = run_ocr(page_rgb, blocks)
+        else:
+            print(f"[page {index}] Standard unruled page. Using Surya layout detector.")
+            blocks = detect_blocks(page_rgb)
+            print(f"[page {index}] layout blocks detected: {len(blocks)}")
+            _update_job(job_id, step=f"running_ocr_page_{index}")
+            try:
+                blocks = run_ocr(page_rgb, blocks)
+            except Exception as exc:
+                _log_error(f"OCR step failed for job {job_id}", exc)
+                raise HTTPException(status_code=500, detail=f"OCR failed: {exc}") from exc
 
         page_text = sum(1 for b in blocks if b.get("text") and str(b["text"]).strip())
         page_crop = sum(1 for b in blocks if b.get("crop_image") is not None)
@@ -265,10 +314,10 @@ async def upload(file: UploadFile = File(...)) -> dict[str, Any]:
         upload_path.write_bytes(content)
 
         image_paths = _resolve_image_paths(upload_path, job_id)
-        all_blocks = _run_pipeline_for_paths(image_paths, job_id)
+        all_blocks = await asyncio.to_thread(_run_pipeline_for_paths, image_paths, job_id)
 
         _update_job(job_id, step="exporting")
-        export_to_word(all_blocks, str(output_file))
+        await asyncio.to_thread(export_to_word, all_blocks, str(output_file))
 
         block_count, text_blocks, cropped_blocks = _count_block_stats(all_blocks)
         full_text = _blocks_to_full_text(all_blocks)
@@ -282,7 +331,7 @@ async def upload(file: UploadFile = File(...)) -> dict[str, Any]:
             "full_text": full_text,
             "blocks": _blocks_to_preview(all_blocks),
         }
-        _update_job(job_id, status="done", error=None, **{
+        _update_job(job_id, status="done", raw_blocks=all_blocks, error=None, **{
             k: v for k, v in result.items() if k not in {"status", "job_id"}
         })
         return result
@@ -294,6 +343,51 @@ async def upload(file: UploadFile = File(...)) -> dict[str, Any]:
         _log_error(f"Unexpected pipeline failure for job {job_id}", exc)
         _update_job(job_id, status="failed", error=str(exc))
         raise HTTPException(status_code=500, detail=f"Pipeline failed: {exc}") from exc
+
+
+class UpdateTextRequest(BaseModel):
+    full_text: str | None = None
+    blocks: list[dict[str, Any]] | None = None
+
+
+@app.post("/update/{job_id}")
+async def update_job_text(job_id: str, req: UpdateTextRequest) -> dict[str, Any]:
+    """Save edited text and regenerate the Word document."""
+    output_path = OUTPUTS_DIR / f"result_{job_id}.docx"
+    job = jobs.get(job_id)
+
+    if req.full_text is not None:
+        paragraphs = [p.strip() for p in req.full_text.split("\n\n") if p.strip()]
+        if not paragraphs and req.full_text.strip():
+            paragraphs = [p.strip() for p in req.full_text.splitlines() if p.strip()]
+
+        new_blocks: list[dict[str, Any]] = [
+            {"type": "text", "text": p, "illegible": False, "crop_image": None}
+            for p in paragraphs
+        ]
+
+        # Preserve non-text/table image crops from original blocks
+        if job and "raw_blocks" in job:
+            for b in job["raw_blocks"]:
+                if b.get("crop_image") is not None:
+                    new_blocks.append(b)
+
+        export_to_word(new_blocks, str(output_path))
+        _update_job(
+            job_id,
+            full_text=req.full_text,
+            blocks=_blocks_to_preview(new_blocks),
+            raw_blocks=new_blocks,
+        )
+        return {
+            "status": "updated",
+            "job_id": job_id,
+            "download_url": f"/download/{job_id}",
+            "full_text": req.full_text,
+            "message": "تغییرات با موفقیت در فایل Word ذخیره شد.",
+        }
+
+    raise HTTPException(status_code=400, detail="متنی برای ذخیره ارسال نشده است.")
 
 
 @app.get("/download/{job_id}")

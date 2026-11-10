@@ -76,7 +76,16 @@ def build_lexicon() -> set[str]:
         if r["source_image"] in bad or r["source_image"] in gold_pages or r["image_path"] in bad:
             continue
         lex.update(key(w) for w in (r.get("text") or "").split())
+    ext_train = d / "external" / "hw_lines" / "train.jsonl"
+    if ext_train.exists():
+        for r in load_jsonl(ext_train):
+            lex.update(key(w) for w in (r.get("text") or "").split())
     lex.update(key(w.split()[0]) for w in FREQ_LIST.read_text(encoding="utf-8").splitlines() if w.strip())
+    db_words = ROOT / "htr_eval" / "data" / "persian_words_database.txt"
+    if db_words.exists():
+        for line in db_words.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                lex.add(key(line.strip()))
     lex.discard("")
     return lex
 

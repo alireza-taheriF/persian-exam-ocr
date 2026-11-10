@@ -196,6 +196,100 @@
       font-style: italic;
     }
 
+    .edit-container {
+      margin-top: 16px;
+      background: #ffffff;
+      border: 1px solid #cbd5e1;
+      border-radius: 14px;
+      padding: 16px;
+      box-shadow: 0 4px 12px rgba(15, 23, 42, 0.04);
+    }
+
+    .edit-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 10px;
+      font-weight: 700;
+      color: #1e293b;
+      font-size: 0.98rem;
+    }
+
+    .edit-badges {
+      font-size: 0.82rem;
+      color: #64748b;
+      font-weight: 400;
+    }
+
+    .edit-textarea {
+      width: 100%;
+      min-height: 220px;
+      padding: 14px;
+      font-family: inherit;
+      font-size: 1.05rem;
+      line-height: 2.1;
+      direction: rtl;
+      text-align: right;
+      color: #0f172a;
+      background: #f8fafc;
+      border: 1.5px solid #cbd5e1;
+      border-radius: 10px;
+      resize: vertical;
+      box-sizing: border-box;
+      outline: none;
+      transition: border-color 0.2s, background 0.2s;
+    }
+
+    .edit-textarea:focus {
+      border-color: #2563eb;
+      background: #ffffff;
+      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.15);
+    }
+
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 14px;
+    }
+
+    .btn-primary {
+      background: #2563eb;
+      color: #fff;
+      flex: 1;
+      min-width: 180px;
+    }
+    .btn-primary:hover { background: #1d4ed8; }
+
+    .btn-save {
+      background: #059669;
+      color: #fff;
+      flex: 1;
+      min-width: 180px;
+    }
+    .btn-save:hover { background: #047857; }
+
+    .btn-secondary {
+      background: #f1f5f9;
+      color: #334155;
+      border: 1px solid #cbd5e1;
+      padding: 10px 16px;
+    }
+    .btn-secondary:hover { background: #e2e8f0; }
+
+    .save-alert {
+      display: none;
+      margin-top: 10px;
+      padding: 10px 14px;
+      background: #ecfdf5;
+      border: 1px solid #a7f3d0;
+      color: #065f46;
+      border-radius: 8px;
+      font-size: 0.9rem;
+      font-weight: 600;
+    }
+    .save-alert.visible { display: block; }
+
     .copy-btn {
       margin-top: 10px;
       background: #0f766e;
@@ -206,6 +300,7 @@
     @media (max-width: 520px) {
       .actions { grid-template-columns: 1fr; }
       #upload-btn { grid-column: auto; }
+      .btn-row { flex-direction: column; }
     }
   </style>
 </head>
@@ -340,27 +435,93 @@
           return;
         }
 
-        const downloadUrl = "/download/" + data.job_id;
-        const fullText = (data.full_text || "").trim();
-        const previewClass = fullText ? "text-preview" : "text-preview empty";
-        const previewBody = fullText || "متنی استخراج نشد؛ بخش‌های ناخوانا به‌صورت تصویر در Word قرار گرفته‌اند.";
+        const jobId = data.job_id;
+        const initialText = (data.full_text || "").trim();
 
-        showResult(
-          "<strong>خواندن برگه با موفقیت انجام شد.</strong>" +
-            '<div class="stats">' +
-            "بلوک‌های متنی: " + data.text_blocks + " از " + data.block_count + "<br />" +
-            "بخش‌های تصویری (جدول/ناخوانا): " + data.cropped_blocks +
-            "</div>" +
-            '<a class="download-link" href="' + downloadUrl + '">دانلود فایل Word</a>' +
-            '<div class="' + previewClass + '" id="extracted-text">' + escapeHtml(previewBody) + "</div>" +
-            (fullText
-              ? '<button type="button" class="copy-btn" id="copy-btn">کپی متن</button>'
-              : ""),
-          "success"
-        );
+        function countStats(text) {
+          const chars = text.length;
+          const words = text.trim() ? text.trim().split(/\s+/).length : 0;
+          return `${words} کلمه | ${chars} کاراکتر`;
+        }
 
+        const html = `
+          <div style="font-size: 1.15rem; font-weight: 700; color: #1e3a8a; margin-bottom: 8px;">
+            🎉 خواندن برگه با موفقیت انجام شد
+          </div>
+          <div class="stats">
+            📄 بلوک‌های متنی: <strong>${data.text_blocks}</strong> از ${data.block_count} &nbsp;|&nbsp; 
+            🖼️ بخش‌های تصویری/فرمول: <strong>${data.cropped_blocks}</strong>
+          </div>
+
+          <div class="edit-container">
+            <div class="edit-header">
+              <span>✏️ متن استخراج‌شده (مستقیماً در کادر زیر ویرایش کنید):</span>
+              <span id="counter-badge" class="edit-badges">${countStats(initialText)}</span>
+            </div>
+            <textarea id="editor-textarea" class="edit-textarea" placeholder="متنی استخراج نشد؛ در صورت نیاز متن دلخواه را اینجا بنویسید...">${escapeHtml(initialText)}</textarea>
+            
+            <div id="save-msg" class="save-alert"></div>
+
+            <div class="btn-row">
+              <button type="button" id="save-btn" class="btn-save">
+                💾 ذخیره تغییرات و به‌روزرسانی فایل Word
+              </button>
+              <a id="download-btn-link" class="btn-primary btn-link" href="/download/${jobId}">
+                📥 دانلود فایل Word (.docx)
+              </a>
+              <button type="button" id="copy-btn" class="btn-secondary">
+                📋 کپی متن
+              </button>
+            </div>
+          </div>
+        `;
+
+        showResult(html, "success");
+
+        const textarea = document.getElementById("editor-textarea");
+        const counterBadge = document.getElementById("counter-badge");
+        const saveBtn = document.getElementById("save-btn");
+        const downloadBtnLink = document.getElementById("download-btn-link");
         const copyBtn = document.getElementById("copy-btn");
-        if (copyBtn) copyBtn.addEventListener("click", () => copyText(fullText));
+        const saveMsg = document.getElementById("save-msg");
+
+        textarea.addEventListener("input", () => {
+          counterBadge.textContent = countStats(textarea.value) + " (ویرایش‌شده)";
+          saveMsg.className = "save-alert";
+        });
+
+        copyBtn.addEventListener("click", () => copyText(textarea.value));
+
+        saveBtn.addEventListener("click", async () => {
+          saveBtn.disabled = true;
+          saveBtn.textContent = "در حال ذخیره و ساخت Word...";
+          saveMsg.className = "save-alert";
+
+          try {
+            const upRes = await fetch("/update/" + jobId, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ full_text: textarea.value })
+            });
+            const upData = await upRes.json();
+
+            if (upRes.ok) {
+              saveMsg.textContent = "✅ تغییرات با موفقیت ذخیره شد و فایل Word مجدداً با متن ویرایش‌شده ساخته شد.";
+              saveMsg.classList.add("visible");
+              downloadBtnLink.href = upData.download_url + "?t=" + Date.now();
+              counterBadge.textContent = countStats(textarea.value) + " (ذخیره‌شده)";
+            } else {
+              saveMsg.textContent = "❌ خطا در ذخیره: " + (upData.detail || "مشکل ناشناخته");
+              saveMsg.classList.add("visible");
+            }
+          } catch (err) {
+            saveMsg.textContent = "❌ خطا در برقراری ارتباط با سرور هنگام ذخیره.";
+            saveMsg.classList.add("visible");
+          } finally {
+            saveBtn.disabled = false;
+            saveBtn.textContent = "💾 ذخیره تغییرات و به‌روزرسانی فایل Word";
+          }
+        });
       } catch {
         showResult("ارتباط با سرور برقرار نشد. مطمئن شوید سرور در حال اجراست.", "error");
       } finally {
