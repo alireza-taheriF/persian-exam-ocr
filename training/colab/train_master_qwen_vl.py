@@ -167,8 +167,15 @@ def train_colab(args):
     # 3. Load Datasets
     root = Path(args.data_root)
     train_rows = []
-    for manifest_name in ["dataset/train_v3.jsonl", "dataset/train.jsonl", "dataset/external/hw_lines/train.jsonl"]:
-        mp = root / manifest_name
+    manifests = [
+        "dataset/external/hw_lines/train.jsonl",
+        "dataset/external/hw_lines/validation.jsonl",
+        "dataset/dastkhat_train.jsonl",
+        "dataset/train_v3.jsonl",
+        "dataset/train.jsonl",
+    ]
+    for manifest_name in manifests:
+        mp = root / manifest_name if not manifest_name.startswith("/") else Path(manifest_name)
         if mp.exists():
             print(f"Loading {manifest_name}...")
             with open(mp, encoding="utf-8") as f:
@@ -200,7 +207,8 @@ def train_colab(args):
     print("Beginning training loop...")
     for epoch in range(args.epochs):
         for idx, row in enumerate(train_rows):
-            img_p = root / row.get("image_path", row.get("image", ""))
+            p_str = str(row.get("image_path", row.get("image", "")))
+            img_p = Path(p_str) if p_str.startswith("/") else (root / p_str)
             if not img_p.exists():
                 continue
             try:
