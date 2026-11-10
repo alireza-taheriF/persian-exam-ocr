@@ -166,7 +166,7 @@ def train_colab(args):
 
     # 3. Load Datasets
     root = Path(args.data_root)
-    train_rows = []
+    raw_rows = []
     manifests = [
         "dataset/external/hw_lines/train.jsonl",
         "dataset/external/hw_lines/validation.jsonl",
@@ -177,13 +177,26 @@ def train_colab(args):
     for manifest_name in manifests:
         mp = root / manifest_name if not manifest_name.startswith("/") else Path(manifest_name)
         if mp.exists():
-            print(f"Loading {manifest_name}...")
+            cnt = 0
             with open(mp, encoding="utf-8") as f:
                 for line in f:
                     if line.strip():
-                        train_rows.append(json.loads(line))
+                        raw_rows.append(json.loads(line))
+                        cnt += 1
+            print(f"Loaded {cnt:,} records from {manifest_name}")
 
-    print(f"Total training samples gathered: {len(train_rows):,}")
+    # Strictly filter for existing images and non-empty ground-truth text
+    train_rows = []
+    for r in raw_rows:
+        txt = str(r.get("text", "")).strip()
+        if not txt:
+            continue
+        p_str = str(r.get("image_path", r.get("image", "")))
+        img_p = Path(p_str) if p_str.startswith("/") else (root / p_str)
+        if img_p.is_file():
+            train_rows.append(r)
+
+    print(f"✅ Filtered clean training dataset: {len(train_rows):,} verified samples with images & labels")
     random.seed(42)
     random.shuffle(train_rows)
 
@@ -191,33 +204,39 @@ def train_colab(args):
     gold_path = root / "dataset" / "gold.jsonl"
     if gold_path.exists():
         with open(gold_path, encoding="utf-8") as f:
-            gold_rows = [json.loads(l) for l in f if l.strip()]
-        print(f"Loaded Gold Evaluation Benchmark: {len(gold_rows)} lines")
+            for l in f:
+                if l.strip():
+                    g = json.loads(l)
+                    g_img_p = Path(g["image_path"]) if g["image_path"].startswith("/") else (root / g["image_path"])
+                    if g_img_p.is_file():
+                        gold_rows.append(g)
+        print(f"🏆 Loaded Gold Evaluation Benchmark: {len(gold_rows)} validated lines on disk")
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate, weight_decay=0.01)
     model.train()
 
     global_step = 0
     accum_steps = args.gradient_accumulation_steps
+    accum_count = 0
     step_loss = 0.0
+    best_word_acc = 0.0
     t0 = time.time()
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    prompt_text = "متن دست‌نویس فارسی داخل این تصویر را عیناً رونویسی کن:"
 
-    print("Beginning training loop...")
+    print(f"Beginning training loop ({args.epochs} epochs, batch accumulation={accum_steps})...")
     for epoch in range(args.epochs):
+        random.shuffle(train_rows)
         for idx, row in enumerate(train_rows):
             p_str = str(row.get("image_path", row.get("image", "")))
             img_p = Path(p_str) if p_str.startswith("/") else (root / p_str)
-            if not img_p.exists():
-                continue
             try:
                 img = Image.open(img_p).convert("RGB")
             except Exception:
                 continue
 
             answer = str(row.get("text", "")).strip()
-            prompt_text = "متن دست‌نویس فارسی داخل این تصویر را عیناً رونویسی کن:"
             msgs = [
                 {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt_text}]},
                 {"role": "assistant", "content": [{"type": "text", "text": answer}]}
@@ -226,7 +245,6 @@ def train_colab(args):
             inputs = processor(images=[img], text=[text], return_tensors="pt").to(model.device)
 
             labels = inputs["input_ids"].clone()
-            # Mask user prompt from loss calculation
             labels[labels == processor.tokenizer.pad_token_id] = -100
             inputs["labels"] = labels
 
@@ -234,27 +252,28 @@ def train_colab(args):
             loss = outputs.loss / accum_steps
             loss.backward()
             step_loss += loss.item()
+            accum_count += 1
 
-            if (idx + 1) % accum_steps == 0:
+            if accum_count == accum_steps or (idx + 1) == len(train_rows):
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 optimizer.step()
                 optimizer.zero_grad()
                 global_step += 1
+                accum_count = 0
 
                 if global_step % args.log_every == 0:
                     elapsed = time.time() - t0
                     speed = (global_step * accum_steps) / max(1, elapsed)
-                    print(f"Step {global_step:4d} | Loss: {step_loss * accum_steps:.4f} | Speed: {speed:.1f} samples/s", flush=True)
+                    print(f"Step {global_step:4d} | Epoch {epoch+1}/{args.epochs} | Loss: {step_loss * accum_steps:.4f} | Speed: {speed:.1f} samples/s", flush=True)
                     step_loss = 0.0
 
                 if global_step % args.eval_every == 0 and gold_rows:
-                    print("\n--- Running Benchmark Evaluation on Gold Set ---")
+                    print(f"\n--- Running Benchmark Evaluation on Gold Set (Step {global_step}) ---")
                     model.eval()
                     preds, refs = [], []
-                    for g in gold_rows[:50]:  # Quick eval sample
-                        g_img_p = root / g["image_path"]
-                        if not g_img_p.exists():
-                            continue
+                    eval_sample = gold_rows[:60]
+                    for g in eval_sample:
+                        g_img_p = root / g["image_path"] if not g["image_path"].startswith("/") else Path(g["image_path"])
                         g_img = Image.open(g_img_p).convert("RGB")
                         eval_msgs = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt_text}]}]
                         eval_text = processor.apply_chat_template(eval_msgs, tokenize=False, add_generation_prompt=True)
@@ -266,6 +285,16 @@ def train_colab(args):
                         refs.append(g["text"])
                     metrics = compute_metrics(refs, preds)
                     print(f"🏆 Step {global_step} Gold Metrics -> Word Acc: {metrics['word_acc']}% | Char Acc: {metrics['char_acc']}% | CER: {metrics['cer']}", flush=True)
+                    print(f"   Ref sample:  {refs[0]}")
+                    print(f"   Pred sample: {preds[0]}\n", flush=True)
+
+                    if metrics["word_acc"] > best_word_acc:
+                        best_word_acc = metrics["word_acc"]
+                        best_ckpt = out_dir / "best_model"
+                        print(f"⭐ New Best Benchmark: {best_word_acc}%! Saving to {best_ckpt}...", flush=True)
+                        model.save_pretrained(best_ckpt)
+                        processor.save_pretrained(best_ckpt)
+
                     model.train()
 
                 if global_step % args.save_every == 0:
@@ -290,8 +319,8 @@ if __name__ == "__main__":
     parser.add_argument("--lora_r", type=int, default=32)
     parser.add_argument("--lora_alpha", type=int, default=64)
     parser.add_argument("--gradient_accumulation_steps", type=int, default=16)
-    parser.add_argument("--log_every", type=int, default=25)
-    parser.add_argument("--eval_every", type=int, default=200)
-    parser.add_argument("--save_every", type=int, default=500)
+    parser.add_argument("--log_every", type=int, default=10)
+    parser.add_argument("--eval_every", type=int, default=50)
+    parser.add_argument("--save_every", type=int, default=100)
     args = parser.parse_args()
     train_colab(args)
