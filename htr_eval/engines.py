@@ -67,6 +67,13 @@ class HFVisionLM:
 
     def recognize(self, line: Image.Image) -> dict:
         import torch
+        w, h = line.size
+        if w < 32 or h < 32:
+            new_w = max(w, 32)
+            new_h = max(h, 32)
+            padded = Image.new("RGB", (new_w, new_h), (255, 255, 255))
+            padded.paste(line, ((new_w - w) // 2, (new_h - h) // 2))
+            line = padded
         msgs = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": self.PROMPT}]}]
         prompt = self._proc.apply_chat_template(msgs, add_generation_prompt=True)
         inputs = self._proc(images=[line], text=[prompt], return_tensors="pt").to(self._dev)
@@ -267,6 +274,12 @@ ENGINES = {
     "surya": SuryaRec,
     "qwen3vl-lora": lambda: HFVisionLM("qwen3vl-lora", QWEN_FA, adapter=os.environ.get("LORA_ADAPTER", "htr_eval/lora/best")),
     "qwen3vl-fa": lambda: HFVisionLM("qwen3vl-fa", QWEN_FA),
+    "qwen25vl-master-lora": lambda: HFVisionLM(
+        "qwen25vl-master-lora",
+        os.environ.get("BASE_MODEL_ID", "Qwen/Qwen2.5-VL-3B-Instruct"),
+        adapter=os.environ.get("LORA_ADAPTER", "models/lora_persian_htr_master"),
+        prompt="متن دست‌نویس فارسی داخل این تصویر را عیناً رونویسی کن:"
+    ),
 }
 
 
