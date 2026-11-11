@@ -1,0 +1,33 @@
+services:
+  exam-ocr:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: exam-ocr-golden:latest
+    container_name: exam-ocr-golden
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      - OCR_ALLOW_REMOTE=0
+      - OCR_ENGINE=qwen25vl-master-lora
+      - LORA_ADAPTER=models/lora_persian_htr_master
+      - BASE_MODEL_ID=Qwen/Qwen2.5-VL-3B-Instruct
+      - OCR_PYTHON=/opt/venv-qwen/bin/python
+      - PYTHONUNBUFFERED=1
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    volumes:
+      - ./outputs:/app/outputs
+      - ./logs:/app/logs
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 45s

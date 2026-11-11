@@ -183,7 +183,40 @@ exam-ocr/
 
 ## 🚀 راهنمای نصب و راه‌اندازی (Quickstart)
 
-### ۱. ساخت محیط مجازی و نصب وابستگی‌ها
+### ۱. روش طلایی داکر (Golden Offline Container - روش پیشنهادی و تضمینی سرور دانشگاه) 🏆
+
+این روش **بهترین و بدون خطاترین روش استقرار** است. تمام وابستگی‌های CUDA، پایتون، آدپتر LoRA، ماژول‌های لایه‌بندی و دیکشنری ۴۲۷ هزار کلمه‌ای درون کانتینر ایزوله شده‌اند و سیستم مجهز به **مکانیزم خود-آزمایی پیش از پرواز (Zero-Failure Pre-flight Check)** است.
+
+#### گام الف) اجرای مستقیم با داکر کامپوز (در سرور متصل به اینترنت):
+```bash
+git clone git@github.com:alireza-taheriF/exam-ocr.git
+cd exam-ocr
+
+# بالا آوردن سرویس در پس‌زمینه
+docker compose up -d
+```
+
+#### گام ب) استقرار ۱۰۰٪ آفلاین با ایمیج طلایی (بدون نیاز به اینترنت):
+اگر سرور دانشگاه به اینترنت متصل نیست، می‌توانید فایل آرشیو ایمیج را ایجاد و منتقل کنید:
+```bash
+# ۱. تولید فایل فشرده ایمیج در سیستم توسعه (یک‌بار):
+bash scripts/export_golden_tar.sh
+
+# ۲. انتقال فایل exam-ocr-golden-v2.4.tar.gz به سرور دانشگاه و اجرای تک‌دستوری:
+bash scripts/load_golden_image.sh
+```
+
+کانتینر به صورت خودکار موارد زیر را تست و تایید می‌کند:
+1. تشخیص خودکار کارت گرافیک NVIDIA (یا سوئیچ ایمن به CPU در صورت نبود درایور).
+2. استخراج موفق یک برگه آزمون هندسی و تولید آزمایشی فایل Word (.docx).
+3. لود کامل بانک واژگان ۴۲۷,۰۰۰ کلمه‌ای در رم سرور.
+4. اعلام وضعیت سلامت (`HEALTHY`) و باز کردن پورت `8000`.
+
+---
+
+### ۲. روش راه‌اندازی دستی در محیط پایتون (Manual Setup)
+در صورتی که مایل به اجرای پروژه مستقیماً در Virtualenv سیستم‌عامل میزبان هستید:
+
 ```bash
 git clone git@github.com:alireza-taheriF/exam-ocr.git
 cd exam-ocr
@@ -197,28 +230,21 @@ pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-### ۲. استقرار آدپتر لوکال دست‌خط فارسی (LoRA Adapter)
-آدپتر اختصاصی فاین‌تیون‌شده را در پوشه `models/` قرار دهید:
+#### استقرار آدپتر لوکال دست‌خط فارسی (LoRA Adapter):
 ```bash
 mkdir -p models/lora_persian_htr_master
 # در صورتی که فایل آرشیو را دانلود کرده‌اید:
 tar -xzvf models/lora_persian_htr_best.tar.gz -C models/lora_persian_htr_master/
 ```
 
-### ۳. تنظیم متغیرهای محیطی (`.env`) برای اجرای ۱۰۰٪ آفلاین
-فایل `.env` را در ریشه پروژه ایجاد کرده و متغیرهای زیر را قرار دهید:
+#### تنظیم متغیرهای محیطی (`.env`):
 ```env
-# اجرای کاملاً آفلاین بدون اتصال به اینترنت و بدون نیاز به API Key
 OCR_ALLOW_REMOTE=0
 LORA_ADAPTER_PATH=models/lora_persian_htr_master
 BASE_MODEL_ID=Qwen/Qwen2.5-VL-3B-Instruct
-
-# در صورت تمایل به استفاده از موتور محلی Ollama به عنوان آلترناتیو:
-# OCR_ENGINE=ollama
-# OLLAMA_MODEL=qwen2.5vl:latest
 ```
 
-### ۴. اجرای سرویس
+#### اجرای سرویس:
 ```bash
 uvicorn main:app --host 127.0.0.1 --port 8000
 ```

@@ -1,0 +1,16 @@
+.git
+.github
+.venv
+.venv*
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+.DS_Store
+.pytest_cache
+*.zip
+*.tar.gz
+*.mp4
+colab_bundle*
+trocr_training*
+dataset/raw*
