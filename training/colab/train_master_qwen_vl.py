@@ -87,6 +87,24 @@ def compute_metrics(refs: list[str], preds: list[str]) -> dict:
     }
 
 
+def prepare_image(img: Image.Image, max_px: int = 150_000) -> Image.Image:
+    w, h = img.size
+    if w <= 0 or h <= 0:
+        return Image.new("RGB", (64, 64), (255, 255, 255))
+    if w < 32 or h < 32:
+        new_w = max(w, 32)
+        new_h = max(h, 32)
+        padded = Image.new("RGB", (new_w, new_h), (255, 255, 255))
+        padded.paste(img, ((new_w - w) // 2, (new_h - h) // 2))
+        img = padded
+    if img.width * img.height > max_px:
+        k = (max_px / (img.width * img.height)) ** 0.5
+        nw = max(32, round(img.width * k))
+        nh = max(32, round(img.height * k))
+        img = img.resize((nw, nh), Image.Resampling.LANCZOS)
+    return img
+
+
 class PersianHTRDataset(Dataset):
     def __init__(self, data_list: list[dict], root_dir: Path, processor, prompt: str, max_pixels: int = 150_000):
         self.data = data_list
@@ -99,13 +117,7 @@ class PersianHTRDataset(Dataset):
         return len(self.data)
 
     def _fit_image(self, img: Image.Image) -> Image.Image:
-        w, h = img.size
-        if w <= 0 or h <= 0:
-            return Image.new("RGB", (64, 64), (255, 255, 255))
-        if img.width * img.height > self.max_px:
-            k = (self.max_px / (img.width * img.height)) ** 0.5
-            img = img.resize((round(img.width * k), round(img.height * k)), Image.Resampling.LANCZOS)
-        return img
+        return prepare_image(img, self.max_px)
 
     def __getitem__(self, idx: int):
         row = self.data[idx]
@@ -233,26 +245,34 @@ def train_colab(args):
             img_p = Path(p_str) if p_str.startswith("/") else (root / p_str)
             try:
                 img = Image.open(img_p).convert("RGB")
+                img = prepare_image(img)
             except Exception:
                 continue
 
             answer = str(row.get("text", "")).strip()
+            if not answer:
+                continue
             msgs = [
                 {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt_text}]},
                 {"role": "assistant", "content": [{"type": "text", "text": answer}]}
             ]
-            text = processor.apply_chat_template(msgs, tokenize=False)
-            inputs = processor(images=[img], text=[text], return_tensors="pt").to(model.device)
+            try:
+                text = processor.apply_chat_template(msgs, tokenize=False)
+                inputs = processor(images=[img], text=[text], return_tensors="pt").to(model.device)
 
-            labels = inputs["input_ids"].clone()
-            labels[labels == processor.tokenizer.pad_token_id] = -100
-            inputs["labels"] = labels
+                labels = inputs["input_ids"].clone()
+                labels[labels == processor.tokenizer.pad_token_id] = -100
+                inputs["labels"] = labels
 
-            outputs = model(**inputs)
-            loss = outputs.loss / accum_steps
-            loss.backward()
-            step_loss += loss.item()
-            accum_count += 1
+                outputs = model(**inputs)
+                loss = outputs.loss / accum_steps
+                loss.backward()
+                step_loss += loss.item()
+                accum_count += 1
+            except Exception:
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                continue
 
             if accum_count == accum_steps or (idx + 1) == len(train_rows):
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
@@ -273,27 +293,32 @@ def train_colab(args):
                     preds, refs = [], []
                     eval_sample = gold_rows[:60]
                     for g in eval_sample:
-                        g_img_p = root / g["image_path"] if not g["image_path"].startswith("/") else Path(g["image_path"])
-                        g_img = Image.open(g_img_p).convert("RGB")
-                        eval_msgs = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt_text}]}]
-                        eval_text = processor.apply_chat_template(eval_msgs, tokenize=False, add_generation_prompt=True)
-                        eval_inputs = processor(images=[g_img], text=[eval_text], return_tensors="pt").to(model.device)
-                        with torch.no_grad():
-                            gen = model.generate(**eval_inputs, max_new_tokens=64, do_sample=False)
-                        pred = processor.batch_decode(gen[:, eval_inputs["input_ids"].shape[1]:], skip_special_tokens=True)[0]
-                        preds.append(pred)
-                        refs.append(g["text"])
-                    metrics = compute_metrics(refs, preds)
-                    print(f"🏆 Step {global_step} Gold Metrics -> Word Acc: {metrics['word_acc']}% | Char Acc: {metrics['char_acc']}% | CER: {metrics['cer']}", flush=True)
-                    print(f"   Ref sample:  {refs[0]}")
-                    print(f"   Pred sample: {preds[0]}\n", flush=True)
+                        try:
+                            g_img_p = root / g["image_path"] if not g["image_path"].startswith("/") else Path(g["image_path"])
+                            g_img = Image.open(g_img_p).convert("RGB")
+                            g_img = prepare_image(g_img)
+                            eval_msgs = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt_text}]}]
+                            eval_text = processor.apply_chat_template(eval_msgs, tokenize=False, add_generation_prompt=True)
+                            eval_inputs = processor(images=[g_img], text=[eval_text], return_tensors="pt").to(model.device)
+                            with torch.no_grad():
+                                gen = model.generate(**eval_inputs, max_new_tokens=64, do_sample=False)
+                            pred = processor.batch_decode(gen[:, eval_inputs["input_ids"].shape[1]:], skip_special_tokens=True)[0]
+                            preds.append(pred)
+                            refs.append(g["text"])
+                        except Exception:
+                            continue
+                    if refs and preds:
+                        metrics = compute_metrics(refs, preds)
+                        print(f"🏆 Step {global_step} Gold Metrics -> Word Acc: {metrics['word_acc']}% | Char Acc: {metrics['char_acc']}% | CER: {metrics['cer']}", flush=True)
+                        print(f"   Ref sample:  {refs[0]}")
+                        print(f"   Pred sample: {preds[0]}\n", flush=True)
 
-                    if metrics["word_acc"] > best_word_acc:
-                        best_word_acc = metrics["word_acc"]
-                        best_ckpt = out_dir / "best_model"
-                        print(f"⭐ New Best Benchmark: {best_word_acc}%! Saving to {best_ckpt}...", flush=True)
-                        model.save_pretrained(best_ckpt)
-                        processor.save_pretrained(best_ckpt)
+                        if metrics["word_acc"] > best_word_acc:
+                            best_word_acc = metrics["word_acc"]
+                            best_ckpt = out_dir / "best_model"
+                            print(f"⭐ New Best Benchmark: {best_word_acc}%! Saving to {best_ckpt}...", flush=True)
+                            model.save_pretrained(best_ckpt)
+                            processor.save_pretrained(best_ckpt)
 
                     model.train()
 
