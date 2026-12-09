@@ -47,11 +47,18 @@ class SuryaRec:
         return {"text": " ".join(t.text for t in out[0].text_lines), "candidates": None}
 
 
+def _build_prompt(base_prompt: str, context: str | None) -> str:
+    if not context or not context.strip():
+        return base_prompt
+    ctx = " ".join(context.strip().split())[:240]
+    return f"زمینه سوال امتحان: «{ctx}»\n{base_prompt}"
+
+
 class HFVisionLM:
-    """Any Hugging Face image-text-to-text OCR model (Qwen-VL fine-tunes etc.), greedy decoding."""
+    """Any Hugging Face image-text-to-text OCR model (Qwen-VL fine-tunes etc.), with token logprob confidence."""
     PROMPT = "متن فارسی داخل این تصویر را عیناً رونویسی کن."
 
-    def __init__(self, name: str, model_id: str, max_new_tokens: int = 96, prompt: str | None = None,
+    def __init__(self, name: str, model_id: str, max_new_tokens: int = 128, prompt: str | None = None,
                  html: bool = False, adapter: str | None = None, dtype=None) -> None:
         import torch
         from transformers import AutoModelForImageTextToText, AutoProcessor
@@ -63,9 +70,13 @@ class HFVisionLM:
         self._model = AutoModelForImageTextToText.from_pretrained(model_id, torch_dtype=dtype).to(self._dev).eval()
         if adapter:  # LoRA adapter from htr_eval/lora_train.py
             from peft import PeftModel
-            self._model = PeftModel.from_pretrained(self._model, adapter).eval()
+            peft_model = PeftModel.from_pretrained(self._model, adapter)
+            if os.environ.get("OCR_MERGE_LORA", "1").strip() == "1":
+                self._model = peft_model.merge_and_unload().eval()
+            else:
+                self._model = peft_model.eval()
 
-    def recognize(self, line: Image.Image) -> dict:
+    def recognize(self, line: Image.Image, *, context: str | None = None) -> dict:
         import torch
         w, h = line.size
         if w < 32 or h < 32:
@@ -74,16 +85,37 @@ class HFVisionLM:
             padded = Image.new("RGB", (new_w, new_h), (255, 255, 255))
             padded.paste(line, ((new_w - w) // 2, (new_h - h) // 2))
             line = padded
-        msgs = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": self.PROMPT}]}]
+        msgs = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": _build_prompt(self.PROMPT, context)}]}]
         prompt = self._proc.apply_chat_template(msgs, add_generation_prompt=True)
         inputs = self._proc(images=[line], text=[prompt], return_tensors="pt").to(self._dev)
+        return_conf = os.environ.get("OCR_RETURN_CONFIDENCE", "1").strip() == "1"
         with torch.no_grad():
-            out = self._model.generate(**inputs, max_new_tokens=self._max, do_sample=False,
-                                       repetition_penalty=1.05)
-        text = self._proc.batch_decode(out[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)[0]
+            out = self._model.generate(
+                **inputs,
+                max_new_tokens=self._max,
+                do_sample=False,
+                repetition_penalty=1.05,
+                return_dict_in_generate=return_conf,
+                output_scores=return_conf,
+            )
+        confidence: float | None = None
+        if return_conf:
+            seq = out.sequences[:, inputs["input_ids"].shape[1]:]
+            if out.scores:
+                logprobs = []
+                for step_idx, step_logits in enumerate(out.scores):
+                    if step_idx >= seq.shape[1]:
+                        break
+                    tok_id = int(seq[0, step_idx].item())
+                    logprobs.append(torch.log_softmax(step_logits[0].float(), dim=-1)[tok_id].item())
+                if logprobs:
+                    confidence = round(sum(logprobs) / len(logprobs), 4)
+        else:
+            seq = out[:, inputs["input_ids"].shape[1]:]
+        text = self._proc.batch_decode(seq, skip_special_tokens=True)[0]
         if self._html:  # surya-ocr-2 answers in HTML
             text = " ".join(unescape(re.sub(r"<[^>]+>", " ", text)).split())
-        return {"text": text.strip(), "candidates": None}
+        return {"text": text.strip(), "confidence": confidence, "candidates": None}
 
 
 class KrakenRec:

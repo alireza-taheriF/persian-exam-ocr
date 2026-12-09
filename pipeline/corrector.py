@@ -102,18 +102,126 @@ def apply_guards(orig: str, new: str, lex: set[str]) -> str:
     return " ".join(out)
 
 
-def correct_lines(lines: list[str], model: str = "qwen3:8b", base_url: str = "http://localhost:11434") -> list[str]:
+_CONFUSION_GROUPS: tuple[str, ...] = (
+    "بپتثنی", "جچحخ", "دذ", "رزژ", "سش", "صض", "طظ", "عغ", "فق", "کگ", "هة",
+)
+_CONFUSION_MAP: dict[str, tuple[str, ...]] = {
+    ch: tuple(c for c in grp if c != ch) for grp in _CONFUSION_GROUPS for ch in grp
+}
+_FREQ_RANK: dict[str, int] | None = None
+
+
+def _load_freq_rank() -> dict[str, int]:
+    global _FREQ_RANK
+    if _FREQ_RANK is not None:
+        return _FREQ_RANK
+    freq: dict[str, int] = {}
+    if _FREQ_LIST.exists():
+        for rank, line in enumerate(_FREQ_LIST.read_text(encoding="utf-8").splitlines(), start=1):
+            if line.strip():
+                k = key(line.split()[0])
+                if k:
+                    freq.setdefault(k, rank)
+    _FREQ_RANK = freq
+    return _FREQ_RANK
+
+
+def is_visual_confusion(a: str, b: str) -> bool:
+    ka, kb = key(a), key(b)
+    if not ka or len(ka) != len(kb) or ka == kb:
+        return False
+    diffs = 0
+    for ca, cb in zip(ka, kb):
+        if ca == cb:
+            continue
+        if cb not in _CONFUSION_MAP.get(ca, ()):
+            return False
+        diffs += 1
+    return 1 <= diffs <= 2
+
+
+def correct_lines_offline(
+    lines: list[str],
+    *,
+    exam_context: str | None = None,
+    glossary: list[str] | None = None,
+) -> list[str]:
+    """Fast zero-LLM offline visual-confusion corrector using Persian lexicon + exam glossary."""
+    lex = get_lexicon()
+    freq = _load_freq_rank()
+    glossary_keys = {key(w) for t in (glossary or []) for w in str(t).split() if key(w)}
+    if exam_context:
+        glossary_keys.update(key(w) for w in exam_context.split() if len(key(w)) >= 3)
+
+    out: list[str] = []
+    for line in lines:
+        if not line.strip():
+            out.append(line)
+            continue
+        fixed: list[str] = []
+        for word in line.split():
+            k = key(word)
+            if not word or _DIGITS.search(word) or _LATIN.search(word) or len(k) < 3 or k in lex or k in glossary_keys:
+                fixed.append(word)
+                continue
+            m = re.match(r"^([^\w]*)(.*?)([^\w]*)$", word, flags=re.UNICODE)
+            prefix, core, suffix = (m.group(1), m.group(2), m.group(3)) if m else ("", word, "")
+            norm_core = normalize_text(core)
+            cands: list[tuple[int, int, str]] = []
+            for idx, ch in enumerate(norm_core):
+                for alt in _CONFUSION_MAP.get(ch, ()):
+                    cand = norm_core[:idx] + alt + norm_core[idx + 1 :]
+                    ck = key(cand)
+                    if ck in glossary_keys:
+                        cands.append((0, 0, cand))
+                    elif ck in freq and freq[ck] <= 25000:
+                        cands.append((1, freq[ck], cand))
+            if cands:
+                cands.sort(key=lambda item: (item[0], item[1]))
+                best = cands[0]
+                if best[0] == 0 and len({c[2] for c in cands if c[0] == 0}) == 1:
+                    fixed.append(f"{prefix}{best[2]}{suffix}")
+                elif best[0] == 1 and (len(cands) == 1 or cands[1][1] >= best[1] * 3):
+                    fixed.append(f"{prefix}{best[2]}{suffix}")
+                else:
+                    fixed.append(word)
+            else:
+                fixed.append(word)
+        out.append(" ".join(fixed))
+    return out
+
+
+def correct_lines(
+    lines: list[str],
+    model: str = "qwen3:8b",
+    base_url: str | None = None,
+    *,
+    exam_context: str | None = None,
+    glossary: list[str] | None = None,
+) -> list[str]:
     if not lines or os.environ.get("OCR_POST_CORRECT", "1") == "0":
         return lines
 
-    lex = get_lexicon()
+    base_url = (base_url or os.environ.get("CORRECTOR_BASE_URL", "http://localhost:11434")).rstrip("/")
+    lex = set(get_lexicon())
+    for term in list(glossary or []) + ([exam_context] if exam_context else []):
+        for w in str(term).split():
+            if k := key(w):
+                lex.add(k)
+
     payload_lines = [{"id": i, "text": t} for i, t in enumerate(lines) if t.strip()]
     if not payload_lines:
         return lines
 
+    user_payload: dict[str, object] = {"context_before": [], "lines": payload_lines, "context_after": []}
+    if exam_context and exam_context.strip():
+        user_payload["exam_context"] = exam_context.strip()
+    if glossary:
+        user_payload["glossary"] = [str(g).strip() for g in glossary if str(g).strip()][:50]
+
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": json.dumps({"context_before": [], "lines": payload_lines, "context_after": []}, ensure_ascii=False)}
+        {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
     ]
 
     body = {
@@ -122,23 +230,18 @@ def correct_lines(lines: list[str], model: str = "qwen3:8b", base_url: str = "ht
         "stream": False,
         "format": "json",
         "think": False,
-        "options": {"temperature": 0}
+        "options": {"temperature": 0},
     }
 
     try:
-        r = requests.post(f"{base_url}/api/chat", json=body, timeout=60)
+        r = requests.post(f"{base_url}/api/chat", json=body, timeout=(3, 60))
         if r.status_code != 200:
-            return lines
+            raise RuntimeError(f"status {r.status_code}")
         data = json.loads(r.json()["message"]["content"])
         corrected_map = {int(x["id"]): str(x["text"]) for x in data.get("lines", [])}
-        
-        out = []
-        for i, orig in enumerate(lines):
-            if i in corrected_map:
-                out.append(apply_guards(orig, corrected_map[i], lex))
-            else:
-                out.append(orig)
-        return out
+        return [apply_guards(orig, corrected_map[i], lex) if i in corrected_map else orig for i, orig in enumerate(lines)]
     except Exception as exc:
-        logger.warning("Post-correction skipped due to error: %s", exc)
+        logger.warning("Local LLM post-correction skipped (%s); trying offline visual-confusion fallback.", exc)
+        if os.environ.get("OCR_OFFLINE_LEXICON_CORRECT", "1").strip() == "1":
+            return correct_lines_offline(lines, exam_context=exam_context, glossary=glossary)
         return lines

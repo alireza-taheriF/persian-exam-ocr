@@ -324,11 +324,25 @@ def _is_loop(text: str) -> bool:
             or any(p in text for p in _PROMPT_ECHO))
 
 
-def _fit_line_height(crop: Image.Image, min_h: int = 64, target_h: int = 96, max_scale: float = 6.0) -> Image.Image:
-    """Chat/phone photos give 10-20 px lines; the engines were measured on ~100 px crops, so scale small ones up."""
-    if crop.height >= min_h:
+_LINE_MIN_H = int(os.environ.get("OCR_LINE_MIN_H", "128"))
+_LINE_TARGET_H = int(os.environ.get("OCR_LINE_TARGET_H", "196"))
+_LINE_MAX_SCALE = float(os.environ.get("OCR_LINE_MAX_SCALE", "8.0"))
+_LINE_PAD_FRAC = float(os.environ.get("OCR_LINE_PAD_FRAC", "0.18"))
+
+
+def _fit_line_height(
+    crop: Image.Image,
+    min_h: int | None = None,
+    target_h: int | None = None,
+    max_scale: float | None = None,
+) -> Image.Image:
+    """Scale small line crops up so Qwen-VL visual patches preserve Persian dots and thin strokes."""
+    eff_min_h = _LINE_MIN_H if min_h is None else min_h
+    eff_target_h = _LINE_TARGET_H if target_h is None else target_h
+    eff_max_scale = _LINE_MAX_SCALE if max_scale is None else max_scale
+    if crop.height >= eff_min_h:
         return crop
-    k = min(max_scale, target_h / max(1, crop.height))
+    k = min(eff_max_scale, eff_target_h / max(1, crop.height))
     return crop.resize((round(crop.width * k), round(crop.height * k)), Image.Resampling.LANCZOS)
 
 
@@ -347,15 +361,45 @@ def _looks_like_text(region: Image.Image) -> bool:
     return sum(1 for x1, y1, x2, y2 in _line_boxes(region) if (x2 - x1) >= 3 * max(1, y2 - y1)) >= 3
 
 
-def _split_lines(region: Image.Image) -> list[Image.Image]:
-    """Surya line detection inside a block, top to bottom (the whole block if none found)."""
+def _pad_box_proportional(box: list[float], w: int, h: int, pad_frac: float = _LINE_PAD_FRAC) -> tuple[int, int, int, int]:
+    """Expand a line box vertically by max(_LINE_PAD, pad_frac * line_height) so Persian dots aren't clipped."""
+    x1, y1, x2, y2 = box
+    v_pad = max(_LINE_PAD, int(round((y2 - y1) * pad_frac)))
+    return (
+        max(0, int(x1) - _LINE_PAD),
+        max(0, int(y1) - v_pad),
+        min(w, int(x2) + _LINE_PAD),
+        min(h, int(y2) + v_pad),
+    )
+
+
+def _split_lines(region: Image.Image, *, chunk_lines: int | None = None) -> list[Image.Image]:
+    """Surya line detection inside a block (or multi-line contextual chunks when OCR_BLOCK_CHUNK_LINES>1)."""
     if region.height <= 85:
         return [_fit_line_height(region)]
     boxes = _line_boxes(region)
+    if not boxes:
+        return [_fit_line_height(region)]
     w, h = region.size
-    crops = [region.crop((max(0, int(x1) - _LINE_PAD), max(0, int(y1) - _LINE_PAD),
-                          min(w, int(x2) + _LINE_PAD), min(h, int(y2) + _LINE_PAD))) for x1, y1, x2, y2 in boxes]
-    return [_fit_line_height(c) for c in (crops or [region])]
+    eff_chunk = int(os.environ.get("OCR_BLOCK_CHUNK_LINES", "0")) if chunk_lines is None else chunk_lines
+    if eff_chunk > 1 and len(boxes) > 1:
+        max_w = int(os.environ.get("OCR_BLOCK_MAX_WIDTH", "1280"))
+        crops: list[Image.Image] = []
+        for start in range(0, len(boxes), eff_chunk):
+            group = boxes[start : start + eff_chunk]
+            gx1, gy1 = min(b[0] for b in group), min(b[1] for b in group)
+            gx2, gy2 = max(b[2] for b in group), max(b[3] for b in group)
+            avg_lh = sum(b[3] - b[1] for b in group) / len(group)
+            v_pad = max(_LINE_PAD, int(round(avg_lh * _LINE_PAD_FRAC)))
+            crop = region.crop((max(0, int(gx1) - _LINE_PAD), max(0, int(gy1) - v_pad),
+                                min(w, int(gx2) + _LINE_PAD), min(h, int(gy2) + v_pad)))
+            if crop.width > max_w:
+                k = max_w / crop.width
+                crop = crop.resize((max_w, max(32, round(crop.height * k))), Image.Resampling.LANCZOS)
+            crops.append(crop)
+        return crops
+    crops = [region.crop(_pad_box_proportional(b, w, h)) for b in boxes]
+    return [_fit_line_height(c) for c in crops]
 
 
 _ENSEMBLE_DEFAULT = "ollama-vision:gemma3:12b,qwen3vl-fa,ollama-vision:qwen3-vl:8b-instruct,kraken-ppocrv6"

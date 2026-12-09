@@ -1,11 +1,14 @@
 """
 Image preprocessing for scanned exam papers and mobile photos.
 
-Steps: grayscale -> deskew -> denoise -> adaptive threshold -> CLAHE.
+Steps: grayscale -> deskew -> illumination normalization -> edge-preserving denoise -> CLAHE.
+Also provides clean ruled-line inpainting for ruled Persian exam notebooks so horizontal
+printed rules do not collide with handwritten diacritics or strokes.
 """
 
 from __future__ import annotations
 
+import os
 import tempfile
 from pathlib import Path
 
@@ -170,12 +173,73 @@ def _save_temp_image(image: np.ndarray) -> Path:
     return temp_path
 
 
-def enhance_page_rgb(image: np.ndarray) -> np.ndarray:
+def _normalize_illumination_l(l_channel: np.ndarray) -> np.ndarray:
+    """Remove slow mobile-camera shadows via wide low-frequency background division without ringing between rules."""
+    h, w = l_channel.shape[:2]
+    small_w = max(16, w // 4)
+    small_h = max(16, h // 4)
+    small = cv2.resize(l_channel, (small_w, small_h), interpolation=cv2.INTER_AREA)
+    k_small = max(25, (min(small_h, small_w) // 4) | 1)
+    bg_small = cv2.GaussianBlur(small, (k_small, k_small), 0)
+    bg = cv2.resize(bg_small, (w, h), interpolation=cv2.INTER_LINEAR)
+    target_bg = float(np.percentile(l_channel, 90))
+    target_bg = max(210.0, min(245.0, target_bg))
+    normalized = np.clip(
+        (l_channel.astype(np.float32) / np.maximum(bg.astype(np.float32), 1.0)) * target_bg,
+        0,
+        255,
+    ).astype(np.uint8)
+    return cv2.addWeighted(normalized, 0.55, l_channel, 0.45, 0)
+
+
+def remove_ruled_lines_rgb(rgb: np.ndarray, *, band_half_px: int = 2) -> np.ndarray:
+    """
+    Detect evenly spaced horizontal notebook rules and cleanly inpaint only the rule pixels
+    that are NOT part of dark handwritten ink strokes crossing the rule.
+
+    Returns the original image unchanged if the page does not have regular ruled lines.
+    """
+    from pipeline.ruled import MIN_RULES, _rule_rows
+
+    if rgb.ndim == 2:
+        rgb = cv2.cvtColor(rgb, cv2.COLOR_GRAY2RGB)
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    rules, spacing, _ = _rule_rows(gray)
+    if len(rules) < MIN_RULES or spacing < 20:
+        return rgb
+    gaps = np.diff(rules)
+    near = [abs(g / spacing - round(g / spacing)) <= 0.2 and round(g / spacing) >= 1 for g in gaps]
+    if float(np.mean(near)) < 0.6:
+        return rgb
+
+    h, w = gray.shape
+    bg = cv2.medianBlur(gray, 31)
+    dark_ink = (bg.astype(np.int16) - gray.astype(np.int16)) > 48
+
+    mask = np.zeros((h, w), dtype=np.uint8)
+    for y in rules:
+        y_lo = max(0, y - band_half_px)
+        y_hi = min(h, y + band_half_px + 1)
+        band_ink = dark_ink[y_lo:y_hi, :]
+        mask[y_lo:y_hi, :] = np.where(band_ink, 0, 255).astype(np.uint8)
+
+    if not np.any(mask):
+        return rgb
+    return cv2.inpaint(rgb, mask, inpaintRadius=2, flags=cv2.INPAINT_TELEA)
+
+
+def enhance_page_rgb(
+    image: np.ndarray,
+    *,
+    mode: str | None = None,
+    inpaint_rules: bool | None = None,
+) -> np.ndarray:
     """
     Enhance a color page for layout detection and OCR without binarizing.
 
-    Applies deskew (using grayscale line detection), light denoise, and CLAHE
-    on the L channel in LAB space so Surya layout and VLM crops stay sharp.
+    Modes (env ``OCR_PREPROCESS_MODE``):
+    - ``fast`` (default): deskew -> shadow normalization -> edge-preserving bilateral denoise -> gentle CLAHE.
+    - ``legacy``: original fastNlMeansDenoising + LAB CLAHE blend.
     """
     if len(image.shape) == 2:
         image = cv2.cvtColor(image, cv2.COLOR_GRAY2RGB)
@@ -188,70 +252,61 @@ def enhance_page_rgb(image: np.ndarray) -> np.ndarray:
         image = _rotate_image(image, angle)
         gray = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
 
-    denoised_gray = cv2.fastNlMeansDenoising(
-        gray,
-        None,
-        h=8,
-        templateWindowSize=7,
-        searchWindowSize=21,
-    )
-
+    active_mode = (mode or os.environ.get("OCR_PREPROCESS_MODE", "fast")).strip().lower()
     lab = cv2.cvtColor(image, cv2.COLOR_RGB2LAB)
     l_channel, a_channel, b_channel = cv2.split(lab)
-    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-    l_channel = clahe.apply(l_channel)
 
-    # Blend denoised luminance with CLAHE for uneven mobile lighting.
-    l_blend = cv2.addWeighted(l_channel, 0.65, denoised_gray, 0.35, 0)
+    if active_mode == "legacy":
+        denoised_gray = cv2.fastNlMeansDenoising(
+            gray,
+            None,
+            h=8,
+            templateWindowSize=7,
+            searchWindowSize=21,
+        )
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        l_channel = clahe.apply(l_channel)
+        l_blend = cv2.addWeighted(l_channel, 0.65, denoised_gray, 0.35, 0)
+    else:
+        l_flat = _normalize_illumination_l(l_channel)
+        l_den = cv2.bilateralFilter(l_flat, d=5, sigmaColor=22, sigmaSpace=22)
+        clahe = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(8, 8))
+        l_clahe = clahe.apply(l_den)
+        l_blend = cv2.addWeighted(l_clahe, 0.55, l_den, 0.45, 0)
+
     enhanced = cv2.merge([l_blend, a_channel, b_channel])
-    return cv2.cvtColor(enhanced, cv2.COLOR_LAB2RGB)
+    rgb_out = cv2.cvtColor(enhanced, cv2.COLOR_LAB2RGB)
+
+    do_inpaint = (
+        inpaint_rules
+        if inpaint_rules is not None
+        else os.environ.get("OCR_INPAINT_RULES", "0").strip() == "1"
+    )
+    if do_inpaint:
+        rgb_out = remove_ruled_lines_rgb(rgb_out)
+
+    return rgb_out
 
 
 def preprocess_image(input_path: str) -> np.ndarray:
-    """
-    Load and preprocess an exam image for downstream OCR/layout steps.
-
-    Args:
-        input_path: Path to a scanned page or mobile photo.
-
-    Returns:
-        Preprocessed image as a NumPy array (single-channel, uint8).
-        The result is also written to a temporary PNG file on disk.
-    """
+    """Load and preprocess an exam image for downstream OCR/layout steps."""
     image = cv2.imread(input_path)
     if image is None:
         raise ValueError(f"Could not load image from path: {input_path}")
 
-    # a. Convert to grayscale
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-
-    # b. Deskew using Hough line angles (robust for scan + mobile input)
     gray = _deskew(gray)
-
-    # c. Denoise while preserving text edges
-    denoised = cv2.fastNlMeansDenoising(
-        gray,
-        None,
-        h=10,
-        templateWindowSize=7,
-        searchWindowSize=21,
-    )
-
-    # d. Adaptive threshold for uneven lighting (common in phone photos)
+    flat = _normalize_illumination_l(gray)
+    denoised = cv2.bilateralFilter(flat, d=5, sigmaColor=25, sigmaSpace=25)
     thresholded = cv2.adaptiveThreshold(
         denoised,
         maxValue=255,
         adaptiveMethod=cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
         thresholdType=cv2.THRESH_BINARY,
-        blockSize=11,
-        C=2,
+        blockSize=15,
+        C=4,
     )
-
-    # e. Increase local contrast with CLAHE
     clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
     processed = clahe.apply(thresholded)
-
-    # f. Save processed output to a temp path for inspection/debugging
     _save_temp_image(processed)
-
     return processed

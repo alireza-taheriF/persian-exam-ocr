@@ -58,8 +58,8 @@ def test_junk_filter_counting_runs_and_prompt_echo():
 def test_small_line_crops_are_scaled_to_trained_height():
     from PIL import Image
     out = ocr._fit_line_height(Image.new("RGB", (300, 20), "white"))
-    assert out.height == 96 and out.width == 1440 // 1  # x4.8, aspect kept
-    big = Image.new("RGB", (300, 100), "white")
+    assert out.height == 160 and out.width == 2400  # x8.0 (min_h=128, target_h=196)
+    big = Image.new("RGB", (300, 140), "white")
     assert ocr._fit_line_height(big) is big
 
 

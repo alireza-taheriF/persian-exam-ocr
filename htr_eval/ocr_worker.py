@@ -2,7 +2,8 @@
 
 The app's venv pins transformers<4.46 (surya 0.6) while the OCR engines need transformers>=5,
 so recognition runs here, in a second interpreter (OCR_PYTHON). Protocol, one JSON per line:
-stdout {"ready": true} once loaded; then stdin {"png": <base64>} -> stdout {"text": "..."}.
+stdout {"ready": true} once loaded; then stdin {"png": <base64>, "context": <optional str>} ->
+stdout {"text": "...", "confidence": <float|null>}.
 """
 from __future__ import annotations
 
@@ -23,8 +24,15 @@ def main() -> int:
     out.write('{"ready": true}\n')
     out.flush()
     for raw in sys.stdin:
-        img = Image.open(BytesIO(base64.b64decode(json.loads(raw)["png"]))).convert("RGB")
-        out.write(json.dumps({"text": engine.recognize(img)["text"]}, ensure_ascii=False) + "\n")
+        req = json.loads(raw)
+        img = Image.open(BytesIO(base64.b64decode(req["png"]))).convert("RGB")
+        ctx = req.get("context")
+        try:
+            res = engine.recognize(img, context=ctx)
+        except TypeError:
+            res = engine.recognize(img)
+        payload = {"text": res["text"], "confidence": res.get("confidence")}
+        out.write(json.dumps(payload, ensure_ascii=False) + "\n")
         out.flush()
     return 0
 

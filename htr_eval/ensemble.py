@@ -1,22 +1,25 @@
 """Fuse several engines' predictions for the same line crops: word-level vote around the line-level medoid.
 
     .venv/bin/python -m htr_eval.ensemble --out htr_eval/cache/fused.jsonl A.jsonl B.jsonl C.jsonl ...
-    .venv/bin/python -m htr_eval.harness --pred htr_eval/cache/fused.jsonl
 Per line: the medoid is the candidate with the smallest total edit distance to the others; every other candidate is
 aligned to it word by word, and a medoid word is replaced when more aligned candidates agree on another word.
-Ties keep the medoid word. Inputs are the JSONL files written by htr_eval.run (same image_path keys).
+Ties keep the medoid word. Also provides ``fuse_weighted`` for confidence-weighted cascade/TTA voting.
 """
 from __future__ import annotations
 
 import argparse
 import json
-from collections import Counter
+from collections import Counter, defaultdict
 from difflib import SequenceMatcher
 from pathlib import Path
 
-from htr_eval.harness import load_jsonl
 from pipeline.normalizer import normalize_text
 from training.eval.metrics import levenshtein
+
+
+def load_jsonl(path) -> list[dict]:
+    with open(path, encoding="utf-8") as f:
+        return [json.loads(l) for l in f if l.strip()]
 
 
 def fuse(cands: list[str]) -> str:
@@ -30,13 +33,64 @@ def fuse(cands: list[str]) -> str:
             if op == "equal":
                 for i in range(i1, i2):
                     votes[i].append(med[i])
-            elif op == "replace" and i2 - i1 == j2 - j1:  # same-length substitution: one vote per aligned word
+            elif op == "replace" and i2 - i1 == j2 - j1:
                 for k in range(i2 - i1):
                     votes[i1 + k].append(words[j1 + k])
     out = []
     for v in votes:
         word, n = Counter(v).most_common(1)[0]
         out.append(word if n > Counter(v)[v[0]] else v[0])
+    return " ".join(out)
+
+
+def fuse_weighted(
+    cands: list[str],
+    weights: list[float] | None = None,
+    lexicon: set[str] | None = None,
+) -> str:
+    """Confidence-weighted word-level ROVER fusion for cascade and TTA outputs."""
+    if not cands:
+        return ""
+    if len(cands) == 1:
+        return cands[0]
+    w_list = list(weights) if weights and len(weights) == len(cands) else [1.0] * len(cands)
+
+    def _medoid_cost(idx: int) -> float:
+        x = cands[idx]
+        return sum(w_list[j] * levenshtein(x, y) for j, y in enumerate(cands)) - (0.01 * w_list[idx])
+
+    med_idx = min(range(len(cands)), key=_medoid_cost)
+    med = cands[med_idx].split()
+    med_w = w_list[med_idx]
+
+    slot_scores: list[dict[str, float]] = [defaultdict(float) for _ in med]
+    for i, w in enumerate(med):
+        slot_scores[i][w] += med_w
+
+    for idx, c in enumerate(cands):
+        if idx == med_idx:
+            continue
+        words = c.split()
+        cw = w_list[idx]
+        for op, i1, i2, j1, j2 in SequenceMatcher(None, med, words, autojunk=False).get_opcodes():
+            if op == "equal":
+                for i in range(i1, i2):
+                    slot_scores[i][med[i]] += cw
+            elif op == "replace" and i2 - i1 == j2 - j1:
+                for k in range(i2 - i1):
+                    slot_scores[i1 + k][words[j1 + k]] += cw
+
+    out: list[str] = []
+    for i, scores in enumerate(slot_scores):
+        if lexicon:
+            adjusted = {
+                word: score + (0.15 if word in lexicon else 0.0)
+                for word, score in scores.items()
+            }
+        else:
+            adjusted = scores
+        best_word = max(adjusted.items(), key=lambda kv: (kv[1], kv[0] == med[i]))[0]
+        out.append(best_word)
     return " ".join(out)
 
 
